@@ -1669,6 +1669,24 @@ files = [
 ]
 
 [[package]]
+name = "termaid"
+version = "0.14.1"
+description = "Render Mermaid diagrams in your terminal or Python app"
+optional = false
+python-versions = ">=3.9"
+groups = ["main"]
+files = [
+    {file = "termaid-0.14.1-py3-none-any.whl", hash = "sha256:53a8a2f26c2f439ef5a155fb63a24868f4766b839624029270f63f9c3cee0a68"},
+    {file = "termaid-0.14.1.tar.gz", hash = "sha256:7cfe898cea57ba647a1ac172207620a6c80ab0d5ca2418e2b7c97f0c31c68814"},
+]
+
+[package.extras]
+dev = ["pytest (>=7.0)", "pytest-snapshot"]
+rich = ["rich (>=13.0)"]
+textual = ["textual (>=0.40)"]
+tui = ["textual (>=0.40)"]
+
+[[package]]
 name = "textual"
 version = "8.2.8"
 description = "Modern Text User Interface framework"
@@ -1831,4 +1849,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.14,<4.0"
-content-hash = "1b56d774daf4fd0cb9b6a529c467680f12afdbe44a57f6968ea007b8f4f6ceee"
+content-hash = "5de55d38f29c34b8f7b158b9e0b0e44b15bffe6103e9e1be5e5e22debaf2cd4c"

@@ -5,16 +5,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar
 
-from textual.app import ComposeResult
+from textual.app import ComposeResult, RenderResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.events import Click, Key
+from textual.content import Content
+from textual.css.query import NoMatches
+from textual.events import Click, Key, Resize
+from textual.widget import Widget
 from textual.widgets import Markdown, Rule, Static, TextArea
-from textual.widgets.markdown import MarkdownStream
+from textual.widgets._label import Label
+from textual.widgets.markdown import MarkdownBlock, MarkdownFence, MarkdownStream
 from textual.widgets.text_area import Edit, EditResult
 
 from harnh3x.commands import matching_commands
 from harnh3x.tui.export import copy_response
+from harnh3x.tui.mermaid import draw, is_mermaid
 from harnh3x.tui.text import (
     _clip,
     _panel_inner_width,
@@ -151,6 +156,206 @@ class TurnHeading(Vertical):
         yield Rule(line_style="solid")
 
 
+class MermaidBody(Widget):
+    """Paints a diagram or its source. A string would be read as markup."""
+
+    DEFAULT_CSS = """
+    MermaidBody {
+        height: auto;
+        width: auto;
+    }
+    """
+
+    def __init__(self, visual: RenderResult) -> None:
+        super().__init__()
+        self._visual: RenderResult = visual
+
+    def show(self, visual: RenderResult) -> None:
+        self._visual = visual
+        self.clear_cached_dimensions()
+        self.refresh(layout=True)
+
+    def render(self) -> RenderResult:
+        return self._visual
+
+
+class MermaidFence(MarkdownFence):
+    """A code fence. A mermaid fence is drawn, and a click shows its source."""
+
+    DEFAULT_CSS = """
+    MermaidFence.-drawn {
+        border: round $secondary;
+        border-subtitle-color: $text-muted;
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, markdown: Markdown, token, code: str) -> None:
+        super().__init__(markdown, token, code)
+        self._mermaid = is_mermaid(self.lexer)
+        self._drawing = None
+        self._showing_source = False
+        self._generation = 0
+        self._worker_running = False
+        self._drawn_width = 0
+
+    def compose(self) -> ComposeResult:
+        if self._mermaid:
+            yield MermaidBody(self._highlighted_code)
+        else:
+            yield Label(self._highlighted_code, id="code-content", expand=True)
+
+    def on_mount(self) -> None:
+        if self._mermaid:
+            self.call_after_refresh(self._schedule)
+
+    def on_resize(self, event: Resize) -> None:
+        if not self._mermaid:
+            return
+        if self._fit_width() == self._drawn_width and self._drawing is not None:
+            return
+        self._schedule()
+
+    def on_click(self, event: Click) -> None:
+        if not self._mermaid or self._drawing is None:
+            return
+        if self.text_selection is not None:
+            event.stop()
+            return
+        event.stop()
+        self._showing_source = not self._showing_source
+        self._sync_view()
+
+    def set_content(self, content: Content) -> None:
+        if not self._mermaid:
+            super().set_content(content)
+            return
+        self._content = content
+        self._highlighted_code = content
+        self._sync_view()
+
+    def _copy_context(self, block) -> None:
+        super()._copy_context(block)
+        # A streamed fence can open before its info string arrives.
+        self._mermaid = is_mermaid(self.lexer)
+
+    async def _update_from_block(self, block) -> None:
+        if not isinstance(block, MarkdownFence):
+            await super()._update_from_block(block)
+            return
+        was = self._mermaid
+        self._copy_context(block)
+        if self._mermaid and not was:
+            await self.remove_children()
+            await self.mount(MermaidBody(self._highlighted_code))
+        elif was and not self._mermaid:
+            self._drawing = None
+            self._showing_source = False
+            await self.remove_children()
+            await self.mount(
+                Label(self._highlighted_code, id="code-content", expand=True)
+            )
+            self.border_subtitle = ""
+            self.remove_class("-drawn")
+            return
+        if self._mermaid:
+            if self._showing_source or self._drawing is None:
+                self._sync_view()
+            self._schedule()
+            return
+        self.set_content(self._highlighted_code)
+
+    def finish(self) -> None:
+        """Redraw now that the surrounding answer is complete."""
+        self._schedule()
+
+    def _streaming(self) -> bool:
+        widget = self.parent
+        while widget is not None:
+            if isinstance(widget, AgentAnswer):
+                return widget._live
+            widget = widget.parent
+        return False
+
+    def _fit_width(self) -> int:
+        width = self.content_region.width
+        if width <= 0:
+            width = self.size.width
+        return width
+
+    def _schedule(self) -> None:
+        if not self._mermaid or not self.is_mounted:
+            return
+        width = self._fit_width()
+        if width < 1:
+            return
+        self._generation += 1
+        if self._worker_running:
+            return
+        generation = self._generation
+        source = self.code
+        partial = self._streaming()
+        self._worker_running = True
+
+        def work() -> None:
+            drawing = draw(source, width, partial=partial)
+            try:
+                self.app.call_from_thread(self._apply, generation, drawing, width)
+            except RuntimeError:
+                return
+
+        self.run_worker(
+            work,
+            name="mermaid",
+            group="mermaid",
+            thread=True,
+            exit_on_error=False,
+        )
+
+    def _apply(self, generation: int, drawing, width: int) -> None:
+        self._worker_running = False
+        if not self.is_mounted:
+            return
+        if generation != self._generation:
+            self._schedule()
+            return
+        self._drawn_width = width
+        self._drawing = drawing
+        if drawing is None:
+            self._showing_source = False
+        self._sync_view()
+
+    def _sync_view(self) -> None:
+        if not self.is_mounted:
+            return
+        try:
+            body = self.query_one(MermaidBody)
+        except NoMatches:
+            return
+        show_source = self._showing_source or self._drawing is None
+        body.show(self._highlighted_code if show_source else self._drawing)
+        if self._drawing is None:
+            self.border_subtitle = ""
+            self.remove_class("-drawn")
+        else:
+            self.add_class("-drawn")
+            self.border_subtitle = (
+                "click for diagram" if show_source else "click for source"
+            )
+        self.clear_cached_dimensions()
+        self.refresh(layout=True)
+
+
+class TranscriptMarkdown(Markdown):
+    """Transcript markdown. A mermaid fence is drawn instead of highlighted."""
+
+    BLOCKS: ClassVar[dict[str, type[MarkdownBlock]]] = {
+        **Markdown.BLOCKS,
+        "fence": MermaidFence,
+        "code_block": MermaidFence,
+    }
+
+
 class UserMessage(Vertical):
     """A sent message. The text is Markdown, including code fences."""
 
@@ -172,7 +377,7 @@ class UserMessage(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static("You", markup=False, classes="you-label")
-        yield Markdown(self.source, open_links=False)
+        yield TranscriptMarkdown(self.source, open_links=False)
 
 
 class AnswerIcon(Static, can_focus=True):
@@ -300,7 +505,7 @@ class AgentAnswer(Vertical):
         yield Static("Agent", markup=False, classes="agent-label")
         # A live answer starts empty. Markdown mounts by replacing every
         # block, so the stream appends instead of rebuilding on each token.
-        yield Markdown(None if self._live else self.source, open_links=False)
+        yield TranscriptMarkdown(None if self._live else self.source, open_links=False)
         yield ExportRow()
 
     def on_mount(self) -> None:
@@ -314,6 +519,12 @@ class AgentAnswer(Vertical):
             return
         self._stream = Markdown.get_stream(self.query_one(Markdown))
         self._kick()
+
+    def finish(self) -> None:
+        """The streamed answer is complete. Redraw its mermaid fences in full."""
+        self._live = False
+        for fence in self.query(MermaidFence):
+            fence.finish()
 
     def on_unmount(self) -> None:
         self._closed = True

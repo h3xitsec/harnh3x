@@ -763,6 +763,7 @@ class HarnessApp(App):
         self._mount_new_compactions()
         self._end_busy()
         self._note("Stopped.")
+        self._finish_live_answer()
         self._refresh_banner()
         if self.initial is not None:
             self.exit()
@@ -1330,6 +1331,7 @@ class HarnessApp(App):
             self._set_phase(f"Running {name}…")
         self._mount_new_compactions()
         if not self._rendering and not self._tools_open:
+            self._finish_live_answer()
             self.tools = None
             self._tools_open = True
             self._reasoning_open = False
@@ -1348,6 +1350,11 @@ class HarnessApp(App):
     def _settle_tools(self) -> None:
         for box in self.query(ToolBox):
             box.settle()
+
+    def _finish_live_answer(self) -> None:
+        live = self._live_answer
+        if live is not None and live.is_attached:
+            live.finish()
 
     def _finish(self, answer: str | None, reasoning: str, refocus: bool = True) -> None:
         self._mount_new_compactions()
@@ -1390,6 +1397,7 @@ class HarnessApp(App):
             transcript.mount(AgentAnswer(answer))
         elif answer and answer != self._msg_content:
             transcript.mount(AgentAnswer(answer, error=is_failure_answer(answer)))
+        self._finish_live_answer()
         self._refresh_banner()
         if self.initial is None and self.review is None:
             composer = self.query_one(Composer)

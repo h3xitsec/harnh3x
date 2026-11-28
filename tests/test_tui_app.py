@@ -1365,6 +1365,142 @@ def test_user_message_renders_markdown():
     asyncio.run(drive())
 
 
+def test_draw_fits_a_narrow_width_and_skips_unknown_types():
+    from harnh3x.tui.mermaid import draw
+
+    source = "flowchart LR\n    A[Start here now] --> B[Finish later please]"
+    wide = draw(source, 80)
+    narrow = draw(source, 24)
+    assert wide is not None and narrow is not None
+    assert "┌" in wide.plain
+    wide_width = max(len(line) for line in wide.plain.splitlines())
+    narrow_width = max(len(line) for line in narrow.plain.splitlines())
+    assert narrow_width <= 24
+    assert narrow_width < wide_width
+    assert draw("sankey-beta\nA,B,10", 80) is None
+    assert draw("", 40) is None
+    assert draw(source, 0) is None
+
+
+def test_agent_answer_draws_mermaid_and_keeps_other_fences():
+    from harnh3x.tui.panels import MermaidBody, MermaidFence
+
+    answer = """\
+See this.
+
+```mermaid
+flowchart LR
+    A --> B
+```
+
+```python
+class Command:
+    name: str
+```
+
+```sankey-beta
+A,B,10
+```
+"""
+    session = SimpleNamespace(workspace="ws", model="m", messages=[])
+    app = ReviewApp(session, "summarize", [], "", answer)
+
+    async def drive():
+        async with app.run_test(size=(80, 40)) as pilot:
+            fences = list(app.query(MermaidFence))
+            assert [fence.lexer for fence in fences] == [
+                "mermaid",
+                "python",
+                "sankey-beta",
+            ]
+            mermaid, python, sankey = fences
+            await _wait_for(
+                pilot,
+                lambda: mermaid._drawing is not None and not mermaid._worker_running,
+            )
+            body = mermaid.query_one(MermaidBody)
+            assert "┌" in body.render().plain
+            assert mermaid.has_class("-drawn")
+            assert mermaid.border_subtitle == "click for source"
+            assert mermaid.size.height >= 5
+            assert "```mermaid" in app.query_one(AgentAnswer).source
+
+            await pilot.click(mermaid)
+            assert mermaid._showing_source
+            assert "flowchart LR" in body.render().plain
+            assert mermaid.border_subtitle == "click for diagram"
+
+            assert "class Command" in python._highlighted_code.plain
+            assert any(span.style != "$text" for span in python._highlighted_code.spans)
+            assert not python._mermaid
+            assert "A,B,10" in sankey._highlighted_code.plain
+            assert sankey.query_one("#code-content")
+            assert not sankey._mermaid
+            assert not sankey.has_class("-drawn")
+
+    asyncio.run(drive())
+
+
+def test_split_opening_fence_still_draws_mermaid():
+    from harnh3x.tui.panels import MermaidBody, MermaidFence
+
+    session = SimpleNamespace(workspace="ws", model="m", messages=[])
+    app = HarnessApp(session, lambda *args, **kwargs: "", show_tools=True)
+    rest = "flowchart LR\n    A --> B\n```\n"
+
+    async def drive():
+        async with app.run_test(size=(80, 30)) as pilot:
+            app._apply_delta("content", "```mer")
+            await pilot.pause()
+            app._apply_delta("content", "maid\n" + rest)
+            app._after_turn("```mermaid\n" + rest, 0)
+
+            def drawn():
+                fences = [
+                    fence
+                    for fence in app.query(MermaidFence)
+                    if fence._mermaid and fence.is_attached
+                ]
+                return bool(fences) and fences[0]._drawing is not None
+
+            await _wait_for(pilot, drawn)
+            fence = next(fence for fence in app.query(MermaidFence) if fence._mermaid)
+            assert "┌" in fence.query_one(MermaidBody).render().plain
+
+    asyncio.run(drive())
+
+
+def test_streamed_mermaid_draws_when_the_answer_finishes():
+    from harnh3x.tui.panels import MermaidBody, MermaidFence
+
+    session = SimpleNamespace(workspace="ws", model="m", messages=[])
+    app = HarnessApp(session, lambda *args, **kwargs: "", show_tools=True)
+    answer = AgentAnswer("", stream=True)
+
+    async def drive():
+        async with app.run_test(size=(80, 30)) as pilot:
+            app.query_one("#transcript").mount(answer)
+            await pilot.pause()
+            answer.append("```mermaid\nflowchart LR\n    A --> B\n```\n")
+            await _wait_for(
+                pilot, lambda: any(fence._mermaid for fence in app.query(MermaidFence))
+            )
+            assert answer._live
+            answer.finish()
+
+            def drawn():
+                fence = app.query_one(MermaidFence)
+                return fence._drawing is not None and not fence._worker_running
+
+            await _wait_for(pilot, drawn)
+            fence = app.query_one(MermaidFence)
+            assert not answer._live
+            assert not fence._streaming()
+            assert "┌" in fence.query_one(MermaidBody).render().plain
+
+    asyncio.run(drive())
+
+
 def test_agent_answer_renders_markdown():
     answer = """\
 ### **Ransomware**
