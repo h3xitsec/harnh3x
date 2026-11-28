@@ -2,7 +2,7 @@
 # A non-empty environment variable overrides the matching scalar.
 # Environment variables do not override providers or mcp.
 
-# One entry per model server. type is required: openai or anthropic.
+# One entry per model server. type is required: openai, azure, or anthropic.
 # An entry without a valid type is skipped and listed as a warning.
 providers:
   ollama:
@@ -18,12 +18,16 @@ providers:
   #   api_key: sk-ant-...
   #   # api_url defaults to https://api.anthropic.com
   # azure:
-  #   type: openai
-  #   # models replaces the /models listing for this provider.
-  #   models:
-  #     - gpt-5-mini
-  #     - gpt-5
-  #   api_url: https://your-resource.openai.azure.com/openai/v1
+  #   type: azure
+  #   # Supply only the unique Foundry resource name; the URL is inferred.
+  #   resource: your-resource
+  #   # Alternatively, api_url may be set to just the resource name or the full URL.
+  #   # api_url: your-resource
+  #   # api_url: https://your-resource.openai.azure.com/openai/v1
+  #   # When using Azure, deployments are auto-discovered unless models is set.
+  #   # models:
+  #   #   - gpt-5-mini
+  #   #   - gpt-5
   #   api_key: ...
 
 # provider/model, or a bare model id served by the first provider that lists it.

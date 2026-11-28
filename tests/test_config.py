@@ -108,6 +108,43 @@ def test_provider_models_keep_their_order_without_duplicates():
     assert providers.entries[1].models is None
 
 
+def test_azure_provider_keeps_its_configured_name():
+    text = (
+        "providers:\n"
+        "  foundry:\n"
+        "    type: azure\n"
+        "    resource: your-resource\n"
+        "    api_key: sk-az\n"
+        "  short:\n"
+        "    type: azure\n"
+        "    api_url: other-resource\n"
+        "    api_key: sk-az\n"
+        "  full:\n"
+        "    type: azure\n"
+        "    api_url: https://demo.openai.azure.com/openai/v1\n"
+        "    api_key: sk-az\n"
+    )
+    _values, _servers, providers = config.parse_config(text, Path("demo.yaml"))
+
+    assert providers.entries == (
+        config.Provider(
+            "foundry",
+            "azure",
+            "https://your-resource.openai.azure.com/openai/v1",
+            "sk-az",
+        ),
+        config.Provider(
+            "short",
+            "azure",
+            "https://other-resource.openai.azure.com/openai/v1",
+            "sk-az",
+        ),
+        config.Provider(
+            "full", "azure", "https://demo.openai.azure.com/openai/v1", "sk-az"
+        ),
+    )
+
+
 def test_provider_without_a_valid_type_is_skipped_with_a_warning():
     text = (
         "providers:\n"
@@ -127,11 +164,11 @@ def test_provider_without_a_valid_type_is_skipped_with_a_warning():
     assert providers.warnings == (
         (
             "providers.litellm",
-            "type is required (openai or anthropic); provider skipped",
+            "type is required (openai, azure, or anthropic); provider skipped",
         ),
         (
             "providers.typo",
-            "type antropic is not openai or anthropic; provider skipped",
+            "type antropic is not openai, azure, or anthropic; provider skipped",
         ),
     )
 
@@ -167,6 +204,14 @@ def test_provider_block_rejects_bad_shapes():
         (
             "providers:\n  claude:\n    type: anthropic\n    api_key: 5\n",
             r"demo.yaml: providers\.claude: api_key must be a non-empty string",
+        ),
+        (
+            "providers:\n  foundry:\n    type: azure\n    api_key: sk-az\n",
+            r"demo.yaml: providers\.foundry: resource or api_url is required for azure",
+        ),
+        (
+            "providers:\n  foundry:\n    type: azure\n    resource: Your_Resource\n    api_key: sk-az\n",
+            r"demo.yaml: providers\.foundry: resource must match \[a-z0-9-\]+",
         ),
     )
     claude = "providers:\n  claude:\n    type: anthropic\n    api_key: k\n"
@@ -343,7 +388,7 @@ def test_missing_provider_message_lists_skipped_entries(monkeypatch):
     monkeypatch.setattr(
         config,
         "PROVIDER_WARNINGS",
-        (("providers.litellm", "type is required (openai or anthropic)"),),
+        (("providers.litellm", "type is required (openai, azure, or anthropic)"),),
     )
 
     with pytest.raises(SystemExit) as missing:
@@ -351,7 +396,7 @@ def test_missing_provider_message_lists_skipped_entries(monkeypatch):
 
     assert str(missing.value).splitlines() == [
         "No provider is configured. Add one under providers: in the config file.",
-        "providers.litellm: type is required (openai or anthropic)",
+        "providers.litellm: type is required (openai, azure, or anthropic)",
     ]
 
 

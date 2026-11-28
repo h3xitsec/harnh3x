@@ -4,6 +4,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
+from urllib.parse import urlparse
 
 from anthropic import AnthropicError
 from openai import (
@@ -15,6 +16,7 @@ from openai import (
 )
 
 from harnh3x import anthropic_api, config
+from harnh3x.azure_foundry import list_deployments
 from harnh3x.anthropic_api import AnthropicClient, status_message
 from harnh3x.config import Provider
 from harnh3x.failures import TIMED_OUT, UNREACHABLE
@@ -107,6 +109,18 @@ def list_models(client: OpenAI | AnthropicClient | None = None) -> list[str]:
 def _provider_models(entry: Provider) -> ProviderModels:
     if entry.models is not None:
         return ProviderModels(entry.name, list(entry.models))
+    # Azure Foundry: list resource deployments instead of /models when using an Azure OpenAI endpoint.
+    try:
+        host = (urlparse(entry.api_url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host.endswith(".openai.azure.com"):
+        try:
+            return ProviderModels(entry.name, list_deployments(entry.api_url, entry.api_key))
+        except SystemExit as exc:
+            return ProviderModels(entry.name, [], str(exc.code))
+        except (OSError, ValueError) as exc:
+            return ProviderModels(entry.name, [], f"Could not list models: {exc}")
     try:
         return ProviderModels(entry.name, list_models(get_client(entry.name)))
     except SystemExit as exc:
