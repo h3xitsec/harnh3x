@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.11.0...harnh3x-v0.12.0) (2026-11-28)
+
+
+### Features
+
+* **tui:** draw mermaid diagrams in the transcript ([310acd1](https://github.com/h3xitsec/harnh3x/commit/310acd19f0df91ac557275f321fac6b4092fefc2))
+
 ## [0.11.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.10.0...harnh3x-v0.11.0) (2026-11-28)
 
 
