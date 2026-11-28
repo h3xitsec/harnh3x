@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.10.0...harnh3x-v0.11.0) (2026-11-28)
+
+
+### Features
+
+* **config:** list deployed models on an Azure OpenAI resource ([8709848](https://github.com/h3xitsec/harnh3x/commit/8709848bb6e36f13aefb2671dc13259f74e37b37))
+
 ## [0.10.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.9.0...harnh3x-v0.10.0) (2026-11-08)
 
 
