@@ -33,7 +33,7 @@ poetry install
 
 The client reads `~/.config/harnh3x/harnh3x.yaml`, or `$XDG_CONFIG_HOME/harnh3x/harnh3x.yaml` when that variable is set. A missing file changes nothing, and the process does not create it. [`harnh3x.yaml.example`](harnh3x.yaml.example) lists every setting. If an old `harnh3x.conf` is still there and the YAML file is not, startup exits and tells you to move the settings.
 
-Each model server is a named entry under `providers`. `type` is `openai` (any OpenAI-compatible chat API: OpenAI, Ollama, LiteLLM, and so on) or `anthropic` (Claude's Messages API), and it picks the request format. An `openai` entry needs `api_url` and `api_key`. An `anthropic` entry needs `api_key`; its `api_url` defaults to `https://api.anthropic.com`. Provider names use lowercase letters, digits, and hyphens.
+Each model server is a named entry under `providers`. `type` is `openai` (any OpenAI-compatible chat API: OpenAI, Ollama, LiteLLM, and so on), `azure` (Azure OpenAI/Foundry over the OpenAI-compatible API), or `anthropic` (Claude's Messages API), and it picks the request format. `openai` and `azure` entries need `api_url` and `api_key`. An `anthropic` entry needs `api_key`; its `api_url` defaults to `https://api.anthropic.com`. Provider names use lowercase letters, digits, and hyphens.
 
 ```yaml
 providers:
@@ -49,16 +49,20 @@ providers:
     type: anthropic
     api_key: sk-ant-...
   azure:
-    type: openai
-    models:
-      - gpt-5-mini
-      - gpt-5
-    api_url: https://your-resource.openai.azure.com/openai/v1
+    type: azure
+    # Prefer setting only the Foundry resource name; URL is inferred.
+    resource: your-resource
+    # Or, equivalently:
+    # api_url: your-resource  # also infers https://your-resource.openai.azure.com/openai/v1
+    # Or the full URL if you prefer:
+    # api_url: https://your-resource.openai.azure.com/openai/v1
     api_key: ...
 model: ollama/qwen3.5-128k
 ```
 
-`models` is optional. When it is set, the picker and startup use that list, in that order, and never query the provider's `/models` endpoint. Use it for servers that list every model they know about (Azure AI Foundry does) instead of the ones you deployed. Without it, the list comes from `/models`.
+`models` is optional. When it is set, the picker and startup use that list, in that order, and never query the provider's `/models` endpoint.
+
+Azure AI Foundry: when `type: azure` (or when `api_url` is an Azure OpenAI resource such as `https://your-resource.openai.azure.com/openai/v1`) and `models` is not set, Harnh3x automatically lists your **deployed** models by calling the resource's deployments inventory, not the generic `/models` catalog. This returns only names you can use for inference on that resource.
 
 `model` is the default model. `provider/model` names the provider when the first segment matches a configured provider name; otherwise the whole value is a model id (so `hf.co/unsloth/...` stays one id), and startup uses the first provider, in file order, whose model list contains it. The model picker lists every provider's models in its own section, so you can switch providers without editing this file.
 

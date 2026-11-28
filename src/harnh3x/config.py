@@ -21,8 +21,8 @@ PLAN_FILE = "plan.md"
 TRANSCRIPT_FILE = "transcript.json"
 ANTHROPIC_API_URL = "https://api.anthropic.com"
 ANTHROPIC_CONTEXT_LIMIT = 200_000
-PROVIDER_TYPES = ("openai", "anthropic")
-_PROVIDER_FIELDS = {"type", "api_url", "api_key", "models"}
+PROVIDER_TYPES = ("openai", "azure", "anthropic")
+_PROVIDER_FIELDS = {"type", "api_url", "api_key", "models", "resource"}
 _REMOVED_SETTINGS = (
     "openai_api_key",
     "openai_api_url",
@@ -314,25 +314,44 @@ def _parse_providers(raw: object, path: Path) -> Providers:
         kind = block.get("type")
         if kind is None:
             warnings.append(
-                (location, "type is required (openai or anthropic); provider skipped")
+                (
+                    location,
+                    "type is required (openai, azure, or anthropic); provider skipped",
+                )
             )
             continue
         if kind not in PROVIDER_TYPES:
             warnings.append(
                 (
                     location,
-                    f"type {kind} is not openai or anthropic; provider skipped",
+                    f"type {kind} is not openai, azure, or anthropic; provider skipped",
                 )
             )
             continue
         api_key = _provider_string(block, "api_key", origin)
         api_url = _provider_string(block, "api_url", origin)
+        resource = _provider_string(block, "resource", origin)
         if api_key is None:
             raise SystemExit(f"{origin}: api_key is required")
-        if api_url is None:
-            if kind == "openai":
-                raise SystemExit(f"{origin}: api_url is required")
-            api_url = ANTHROPIC_API_URL
+        if kind == "azure":
+            # Accept either a full URL or a short resource name. Also allow api_url to be the short name.
+            if api_url is None and resource is None:
+                raise SystemExit(f"{origin}: resource or api_url is required for azure")
+            endpoint = resource or api_url
+            assert isinstance(endpoint, str)  # for mypy
+            if "://" not in endpoint:
+                # Treat as resource name; validate like a server name (letters, digits, hyphens)
+                if _SERVER_NAME.fullmatch(endpoint) is None:
+                    raise SystemExit(f"{origin}: resource must match [a-z0-9-]+")
+                api_url = f"https://{endpoint}.openai.azure.com/openai/v1"
+            else:
+                # Full URL was provided; keep it.
+                api_url = endpoint
+        else:
+            if api_url is None:
+                if kind == "openai":
+                    raise SystemExit(f"{origin}: api_url is required")
+                api_url = ANTHROPIC_API_URL
         entries.append(
             Provider(
                 name=name,
