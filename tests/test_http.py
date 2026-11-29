@@ -30,6 +30,7 @@ def _json_get(payloads):
 
     return fake_get, seen
 
+
 def test_validate_url_without_url_raises_error():
     with pytest.raises(ValueError, match="url is required"):
         validate_url(None)
@@ -40,6 +41,7 @@ def test_validate_url_without_url_raises_error():
     with pytest.raises(ValueError, match="url is required"):
         validate_url(True)
 
+
 def test_validate_url_with_invalid_url_raises_error():
     with pytest.raises(ValueError, match="url host is required"):
         validate_url("https://:80/path")
@@ -49,6 +51,7 @@ def test_validate_url_with_invalid_url_raises_error():
         validate_url("ftp://127.0.0.1/path")
     with pytest.raises(ValueError, match="blocked url credentials"):
         validate_url("http://user:pass@1.1.1.1/path")
+
 
 def test_wikipedia_search_lists_titles_with_urls(tmp_path, monkeypatch):
     payload = {
@@ -419,6 +422,51 @@ def test_http_openers_pin_every_connection():
     assert connection.host == "dns.test"
 
 
+def test_page_fetch_sends_browser_navigation_headers(tmp_path, monkeypatch):
+    seen = {}
+
+    def open_request(request, types=None):
+        seen["request"] = request
+        return 200, "text/html", b"<html></html>"
+
+    monkeypatch.setattr(tools.http, "_open_request", open_request)
+    status, media, body = tools.http._http_get("https://1.1.1.1/page")
+    assert (status, media, body) == (200, "text/html", b"<html></html>")
+    headers = seen["request"].headers
+    assert headers["User-agent"] == tools.http.USER_AGENT
+    assert f"Chrome/{tools.http.CHROME_VERSION}" in tools.http.USER_AGENT
+    assert headers["Upgrade-insecure-requests"] == "1"
+    assert headers["Sec-fetch-dest"] == "document"
+    assert headers["Sec-fetch-mode"] == "navigate"
+    assert headers["Sec-fetch-site"] == "none"
+    assert f'v="{tools.http.CHROME_VERSION}"' in headers["Sec-ch-ua"]
+
+    fetched = _install_http(
+        monkeypatch,
+        [{"code": 200, "body": b"ok", "headers": {"Content-Type": "text/html"}}],
+    )
+    page = execute_tool(
+        "http_request", {"method": "GET", "url": "http://1.1.1.1/page"}, tmp_path
+    )
+    assert "status_code: 200" in page
+    assert fetched[0].headers["Sec-fetch-dest"] == "document"
+    custom = _install_http(
+        monkeypatch,
+        [{"code": 200, "body": b"ok", "headers": {"Content-Type": "text/plain"}}],
+    )
+    execute_tool(
+        "http_request",
+        {
+            "method": "GET",
+            "url": "http://1.1.1.1/page",
+            "headers": {"Accept": "text/plain"},
+        },
+        tmp_path,
+    )
+    assert custom[0].headers["Accept"] == "text/plain"
+    assert custom[0].headers["Sec-fetch-mode"] == "navigate"
+
+
 def test_http_request_posts_json_and_returns_status(tmp_path, monkeypatch):
     seen = _install_http(
         monkeypatch,
@@ -456,6 +504,7 @@ def test_http_request_posts_json_and_returns_status(tmp_path, monkeypatch):
     assert request.data == b'{"name": "Ada"}'
     assert request.headers["Content-type"] == "application/json"
     assert request.headers["User-agent"] == tools.http.USER_AGENT
+    assert "Sec-fetch-dest" not in request.headers
     assert request.headers["X-test"] == "yes"
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.full_url).query)
     assert query == {"q": ["1"]}

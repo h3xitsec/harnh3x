@@ -146,15 +146,33 @@ FETCH_TYPES = {
     "application/atom+xml": ".xml",
     PDF_TYPE: ".pdf",
 }
+CHROME_VERSION = "142"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Safari/537.36"
+    f"Chrome/{CHROME_VERSION}.0.0.0 Safari/537.36"
 )
-ACCEPT_HEADER = (
-    "text/html,application/xhtml+xml,application/json,application/xml,"
-    "text/plain,application/pdf;q=0.9,*/*;q=0.5"
-)
+# A bare user agent is treated as a script. These are the headers a Chrome
+# navigation sends, and several sites answer with a challenge without them.
+BROWSER_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,image/apng,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "sec-ch-ua": (
+        f'"Google Chrome";v="{CHROME_VERSION}", '
+        f'"Chromium";v="{CHROME_VERSION}", "Not_A Brand";v="24"'
+    ),
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"macOS"',
+}
 ALLOWED_METHODS = frozenset(
     {"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"}
 )
@@ -336,9 +354,7 @@ def _open_request(
 
 
 def _http_get(url: str) -> tuple[int, str, bytes]:
-    request = urllib.request.Request(
-        url, headers={"User-Agent": USER_AGENT, "Accept": ACCEPT_HEADER}
-    )
+    request = urllib.request.Request(url, headers=BROWSER_HEADERS)
     return _open_request(request)
 
 
@@ -558,7 +574,11 @@ def http_request(workspace: Path, args: dict) -> str:
     validate_url(target)
     headers = _header_map(args.get("headers"))
     data = _request_bytes(args.get("json_body"), args.get("body"), headers)
-    if not _has_header(headers, "user-agent"):
+    if method in {"GET", "HEAD"}:
+        for key, value in BROWSER_HEADERS.items():
+            if not _has_header(headers, key):
+                headers[key] = value
+    elif not _has_header(headers, "user-agent"):
         headers["User-Agent"] = USER_AGENT
     request = urllib.request.Request(target, data=data, headers=headers, method=method)
     opener = _http_opener(follow)
