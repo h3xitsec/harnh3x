@@ -1,7 +1,7 @@
 """Web search, page reading, feeds, and Wikipedia."""
 
+import json
 import re
-import urllib.parse
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -160,39 +160,40 @@ def test_parse_html_errors_for_missing_directory_and_empty(tmp_path):
     assert result == "Error: no article text extracted"
 
 
-def _search_page(rows):
-    parts = ["<html><body>"]
-    for title, href, snippet in rows:
-        parts.append(
-            "<div class='result'>"
-            f"<a class='result__a' href='{href}'>{title}</a>"
-            f"<a class='result__snippet'>{snippet}</a>"
-            "</div>"
-        )
-    parts.append("</body></html>")
-    return "".join(parts)
+def _parallel_text(rows):
+    results = []
+    for title, url, snippet, published in rows:
+        item = {"title": title, "url": url, "excerpts": [snippet]}
+        if published:
+            item["publish_date"] = published
+        results.append(item)
+    return json.dumps({"results": results})
 
 
-def _ddg_href(url):
-    return "https://duckduckgo.com/l/?uddg=" + urllib.parse.quote(url, safe="")
+def _stub_search(monkeypatch, text, *, fail_first=False):
+    calls = []
+
+    def post(url, tool, arguments):
+        calls.append((url, tool, arguments))
+        if fail_first and url == tools.search.PARALLEL_URL:
+            raise ValueError("http status 429")
+        return text
+
+    monkeypatch.setattr(tools.search, "_post_mcp", post)
+    return calls
 
 
-def test_web_search_returns_unwrapped_results(tmp_path, monkeypatch):
-    page = _search_page(
+def test_web_search_returns_public_results(tmp_path, monkeypatch):
+    text = _parallel_text(
         [
-            ("Alpha Title", _ddg_href("https://1.1.1.1/alpha"), "Alpha snippet"),
-            (
-                "Beta Title",
-                "//duckduckgo.com/l/?uddg="
-                + urllib.parse.quote("https://8.8.8.8/beta", safe=""),
-                "Beta snippet",
-            ),
-            ("Secret", _ddg_href("http://127.0.0.1/secret"), "hidden"),
-            ("Bad Scheme", "javascript:alert(1)", "nope"),
-            ("Gamma Title", "https://9.9.9.9/gamma", "Gamma snippet"),
+            ("Alpha Title", "https://1.1.1.1/alpha", "Alpha snippet", ""),
+            ("Beta Title", "https://8.8.8.8/beta", "Beta snippet", ""),
+            ("Secret", "http://127.0.0.1/secret", "hidden", ""),
+            ("Bad Scheme", "javascript:alert(1)", "nope", ""),
+            ("Gamma Title", "https://9.9.9.9/gamma", "Gamma snippet", ""),
         ]
     )
-    monkeypatch.setattr(tools.search, "_search_html", lambda query, recency=None: page)
+    _stub_search(monkeypatch, text)
 
     result = execute_tool(
         "web_search",
@@ -216,12 +217,10 @@ def test_web_search_returns_unwrapped_results(tmp_path, monkeypatch):
 
 def test_web_search_caps_results_and_rejects_bad_input(tmp_path, monkeypatch):
     rows = [
-        (f"Result {index}", f"https://1.1.1.1/{index}", f"snippet {index}")
+        (f"Result {index}", f"https://1.1.1.1/{index}", f"snippet {index}", "")
         for index in range(1, 11)
     ]
-    monkeypatch.setattr(
-        tools.search, "_search_html", lambda query, recency=None: _search_page(rows)
-    )
+    calls = _stub_search(monkeypatch, _parallel_text(rows))
 
     capped = execute_tool(
         "web_search",
@@ -231,19 +230,16 @@ def test_web_search_caps_results_and_rejects_bad_input(tmp_path, monkeypatch):
     assert capped.startswith("1. Result 1\n")
     assert "8. Result 8\n" in capped
     assert "9. Result 9" not in capped
+    assert calls
 
-    calls = {"n": 0}
-
-    def fail(query, recency=None):
-        calls["n"] += 1
+    def fail(url, tool, arguments):
         raise AssertionError("search should not run")
 
-    monkeypatch.setattr(tools.search, "_search_html", fail)
+    monkeypatch.setattr(tools.search, "_post_mcp", fail)
     assert execute_tool("web_search", {}, tmp_path) == "Error: query is required"
     assert execute_tool("web_search", {"query": "  "}, tmp_path) == (
         "Error: query is required"
     )
-    assert calls["n"] == 0
 
     bad_limit = execute_tool(
         "web_search",
@@ -251,64 +247,127 @@ def test_web_search_caps_results_and_rejects_bad_input(tmp_path, monkeypatch):
         tmp_path,
     )
     assert bad_limit == "Error: max_results must be a positive integer"
-    assert calls["n"] == 0
 
 
-def test_search_html_posts_the_query_and_rejects_a_bad_page(monkeypatch):
+def test_post_mcp_sends_the_query_and_reads_sse(monkeypatch):
     seen = {}
 
-    def open_request(request):
+    def open_request(request, types=None):
         seen["body"] = request.data
-        return 200, "text/html", b"<html></html>"
+        seen["types"] = types
+        payload = {
+            "result": {
+                "content": [
+                    {"type": "text", "text": "Title: Alpha\nURL: https://1.1.1.1/a\n"}
+                ]
+            }
+        }
+        body = "event: message\ndata: " + json.dumps(payload) + "\n"
+        return 200, "text/event-stream", body.encode()
 
     monkeypatch.setattr(tools.search, "validate_url", lambda url: None)
     monkeypatch.setattr(tools.search, "_open_request", open_request)
 
-    assert tools.search._search_html("transit", "w") == "<html></html>"
-    fields = urllib.parse.parse_qs(seen["body"].decode())
-    assert fields == {"q": ["transit"], "df": ["w"]}
-
-    monkeypatch.setattr(
-        tools.search, "_open_request", lambda request: (200, "application/json", b"{}")
+    text = tools.search._post_mcp(
+        tools.search.PARALLEL_URL,
+        "web_search",
+        {"objective": "transit", "search_queries": ["transit"]},
     )
-    with pytest.raises(ValueError, match="unsupported content type"):
-        tools.search._search_html("transit")
+    assert text.startswith("Title: Alpha")
+    sent = json.loads(seen["body"])
+    assert sent["method"] == "tools/call"
+    assert sent["params"]["name"] == "web_search"
+    assert sent["params"]["arguments"]["objective"] == "transit"
+    assert "text/event-stream" in seen["types"]
 
-    monkeypatch.setattr(
-        tools.search, "_open_request", lambda request: (500, "text/html", b"no")
-    )
-    with pytest.raises(ValueError, match="http status 500"):
-        tools.search._search_html("transit")
-
-
-def test_web_search_errors_when_nothing_parseable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         tools.search,
-        "_search_html",
-        lambda query, recency=None: _search_page(
-            [("Secret", _ddg_href("http://127.0.0.1/secret"), "hidden")]
-        ),
+        "_open_request",
+        lambda request, types=None: (200, "text/html", b"<html></html>"),
+    )
+    with pytest.raises(ValueError, match="empty search response"):
+        tools.search._post_mcp(tools.search.PARALLEL_URL, "web_search", {})
+
+    monkeypatch.setattr(
+        tools.search,
+        "_open_request",
+        lambda request, types=None: (500, "application/json", b"no"),
+    )
+    with pytest.raises(ValueError, match="http status 500"):
+        tools.search._post_mcp(tools.search.PARALLEL_URL, "web_search", {})
+
+    error = json.dumps({"error": {"message": "rate limited"}}).encode()
+    monkeypatch.setattr(
+        tools.search,
+        "_open_request",
+        lambda request, types=None: (200, "application/json", error),
+    )
+    with pytest.raises(ValueError, match="rate limited"):
+        tools.search._post_mcp(tools.search.PARALLEL_URL, "web_search", {})
+
+
+def test_web_search_errors_when_nothing_usable(tmp_path, monkeypatch):
+    calls = _stub_search(
+        monkeypatch,
+        _parallel_text([("Secret", "http://127.0.0.1/secret", "hidden", "")]),
     )
     private_only = execute_tool("web_search", {"query": "transit"}, tmp_path)
     assert private_only == "Error: no results"
+    assert [url for url, _tool, _args in calls] == [
+        tools.search.PARALLEL_URL,
+        tools.search.EXA_URL,
+    ]
 
-    monkeypatch.setattr(
-        tools.search,
-        "_search_html",
-        lambda query, recency=None: "<html><body></body></html>",
+    _stub_search(monkeypatch, "no titles here")
+    empty = execute_tool("web_search", {"query": "transit"}, tmp_path)
+    assert empty == "Error: no results"
+
+
+def test_web_search_falls_back_to_exa(tmp_path, monkeypatch):
+    text = (
+        "Title: Alpha Title\n"
+        "URL: https://1.1.1.1/alpha\n"
+        "Published: 2024-09-27T00:00:00.000Z\n"
+        "Highlights:\n"
+        "Alpha snippet\n"
     )
+    calls = _stub_search(monkeypatch, text, fail_first=True)
+    result = execute_tool("web_search", {"query": "transit"}, tmp_path)
+    assert "url: https://1.1.1.1/alpha" in result
+    assert "Alpha snippet" in result
+    assert [url for url, tool, _args in calls] == [
+        tools.search.PARALLEL_URL,
+        tools.search.EXA_URL,
+    ]
+    assert calls[1][1] == "web_search_exa"
+
+    def both_fail(url, tool, arguments):
+        raise ValueError("http status 429")
+
+    monkeypatch.setattr(tools.search, "_post_mcp", both_fail)
+    failed = execute_tool("web_search", {"query": "transit"}, tmp_path)
+    assert failed == "Error: http status 429"
+
+    def parallel_fails_exa_empty(url, tool, arguments):
+        if url == tools.search.PARALLEL_URL:
+            raise ValueError("http status 429")
+        return _parallel_text([("Secret", "http://127.0.0.1/secret", "hidden", "")])
+
+    monkeypatch.setattr(tools.search, "_post_mcp", parallel_fails_exa_empty)
     empty = execute_tool("web_search", {"query": "transit"}, tmp_path)
     assert empty == "Error: no results"
 
 
 def test_web_search_site_and_time_filters(tmp_path, monkeypatch):
-    seen = []
-
-    def fake_search(query, recency=None):
-        seen.append((query, recency))
-        return _search_page([("Alpha", "https://1.1.1.1/alpha", "snippet")])
-
-    monkeypatch.setattr(tools.search, "_search_html", fake_search)
+    calls = _stub_search(
+        monkeypatch,
+        _parallel_text(
+            [
+                ("Old", "https://1.1.1.1/old", "stale", "2001-01-01"),
+                ("Alpha", "https://1.1.1.1/alpha", "snippet", "2099-01-01"),
+            ]
+        ),
+    )
 
     result = execute_tool(
         "web_search",
@@ -316,24 +375,25 @@ def test_web_search_site_and_time_filters(tmp_path, monkeypatch):
         tmp_path,
     )
     assert "url: https://1.1.1.1/alpha" in result
-    assert seen == [("asyncio site:docs.python.org", "w")]
+    assert "1.1.1.1/old" not in result
+    objective = calls[0][2]["objective"]
+    assert objective == "asyncio site:docs.python.org (past week)"
+    assert calls[0][2]["search_queries"] == ["asyncio site:docs.python.org"]
 
     plain = execute_tool("web_search", {"query": "asyncio"}, tmp_path)
-    assert "Alpha" in plain
-    assert seen[-1] == ("asyncio", None)
+    assert "Old" in plain
+    assert calls[-1][2]["objective"] == "asyncio"
 
+    before = len(calls)
     bad = execute_tool("web_search", {"query": "asyncio", "time": "hour"}, tmp_path)
     assert bad == "Error: time must be one of d, w, m, y"
-    assert len(seen) == 2
+    assert len(calls) == before
 
 
 def test_research_skill_gates_web_search(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        tools.search,
-        "_search_html",
-        lambda query, recency=None: _search_page(
-            [("Alpha Title", "https://1.1.1.1/alpha", "Alpha snippet")]
-        ),
+    _stub_search(
+        monkeypatch,
+        _parallel_text([("Alpha Title", "https://1.1.1.1/alpha", "Alpha snippet", "")]),
     )
     registry = SkillRegistry()
 

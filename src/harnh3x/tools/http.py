@@ -305,7 +305,10 @@ class _RedirectOrReturn(urllib.request.HTTPErrorProcessor):
     https_response = http_response
 
 
-def _open_request(request: urllib.request.Request) -> tuple[int, str, bytes]:
+def _open_request(
+    request: urllib.request.Request, types: set[str] | None = None
+) -> tuple[int, str, bytes]:
+    allowed = FETCH_TYPES if types is None else types
     opener = urllib.request.build_opener(
         _CheckedRedirectHandler,
         urllib.request.ProxyHandler({}),
@@ -315,7 +318,7 @@ def _open_request(request: urllib.request.Request) -> tuple[int, str, bytes]:
     try:
         with opener.open(request, timeout=FETCH_TIMEOUT) as response:
             media = _media_type(response.headers.get("Content-Type", ""))
-            if media not in FETCH_TYPES:
+            if media not in allowed:
                 raise ValueError(f"unsupported content type '{media or 'unknown'}'")
             body = _read_limited(response, FETCH_MAX_BYTES)
             return response.status, media, body
