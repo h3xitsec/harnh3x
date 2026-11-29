@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.1](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.12.0...harnh3x-v0.12.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **tools:** read pages that answer a script with a challenge ([2b0063e](https://github.com/h3xitsec/harnh3x/commit/2b0063e0b69cb5397a1532ed7426c7d5cf427b16))
+* **tools:** return web search results when the results page is a challenge ([6c0ac90](https://github.com/h3xitsec/harnh3x/commit/6c0ac9066abec1ff5b3c36c1e593a2c25fc4016e))
+
 ## [0.12.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.11.0...harnh3x-v0.12.0) (2026-11-28)
 
 
