@@ -1,1 +1,1 @@
-"""Stdio MCP client used by configured skills."""
+"""MCP clients used by configured skills: stdio, and remote HTTP or SSE."""

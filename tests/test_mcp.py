@@ -2,8 +2,13 @@
 
 import asyncio
 import json
+import queue
 import socket
 import sys
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from helpers import _FAKE_MCP, _banner_text, _mcp_server, _tool_names
 
@@ -540,3 +545,552 @@ def test_status_bar_counts_custom_skills_apart(tmp_path):
             ]
 
     asyncio.run(drive())
+
+
+_PING = {
+    "name": "ping",
+    "description": "Ping",
+    "inputSchema": {"type": "object", "properties": {}},
+}
+
+
+class _Hub:
+    def __init__(self):
+        self.legacy = False
+        self.sse_body = False
+        self.auth = False
+        self.bad_version = False
+        self.redirect = False
+        self.expire = False
+        self.fail_token = False
+        self.step_up = False
+        self.no_register = False
+        self.stop = False
+        self.seen = []
+        self.grants = []
+        self.token_fields = []
+        self.registered = 0
+        self.sessions = 0
+        self.expired_once = False
+        self.stepped = False
+        self.tokens = set()
+        self.messages = queue.Queue()
+
+
+class _RemoteHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        hub = self.server.hub
+        path = urlsplit(self.path).path
+        if hub.legacy and path == "/mcp":
+            self._legacy_stream(hub)
+            return
+        if path == "/authorize":
+            self._authorize()
+            return
+        if path == "/.well-known/oauth-protected-resource/mcp":
+            self._json(
+                {
+                    "resource": self._origin() + "/mcp",
+                    "authorization_servers": [self._origin()],
+                    "scopes_supported": ["read"],
+                }
+            )
+            return
+        if path == "/.well-known/oauth-authorization-server":
+            body = {
+                "authorization_endpoint": self._origin() + "/authorize",
+                "token_endpoint": self._origin() + "/token",
+                "code_challenge_methods_supported": ["S256"],
+            }
+            if not hub.no_register:
+                body["registration_endpoint"] = self._origin() + "/register"
+            self._json(body)
+            return
+        self._send(404, b"")
+
+    def do_POST(self):
+        hub = self.server.hub
+        path = urlsplit(self.path).path
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if path == "/register":
+            hub.registered += 1
+            self._json({"client_id": "dyn-client"}, status=201)
+            return
+        if path == "/token":
+            self._token(hub, raw)
+            return
+        if path == "/messages":
+            self._enqueue(hub, raw)
+            self._send(202, b"")
+            return
+        if path != "/mcp":
+            self._send(404, b"")
+            return
+        if hub.redirect:
+            self.send_response(302)
+            self.send_header("Location", "https://example.com/mcp")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if hub.legacy:
+            self._send(404, b"")
+            return
+        if hub.auth and not self._allowed(hub):
+            self._send(
+                401,
+                b"",
+                extra={"WWW-Authenticate": 'Bearer scope="read"'},
+            )
+            return
+        self._mcp(hub, raw)
+
+    def do_DELETE(self):
+        self._send(200, b"")
+
+    def _allowed(self, hub):
+        header = self.headers.get("Authorization", "")
+        token = header.removeprefix("Bearer ").strip()
+        return bool(token) and token in hub.tokens
+
+    def _mcp(self, hub, raw: bytes) -> None:
+        payload = json.loads(raw.decode() or "{}")
+        hub.seen.append(
+            {
+                "method": payload.get("method"),
+                "session": self.headers.get("MCP-Session-Id"),
+                "protocol": self.headers.get("MCP-Protocol-Version"),
+                "authorization": self.headers.get("Authorization"),
+                "params": payload.get("params"),
+            }
+        )
+        if payload.get("id") is None:
+            self._send(202, b"")
+            return
+        if (
+            hub.expire
+            and payload.get("method") == "tools/call"
+            and not hub.expired_once
+        ):
+            hub.expired_once = True
+            self._send(404, b"")
+            return
+        if hub.step_up and payload.get("method") == "tools/call" and not hub.stepped:
+            hub.stepped = True
+            self._send(
+                403,
+                b"",
+                extra={
+                    "WWW-Authenticate": (
+                        'Bearer error="insufficient_scope", scope="write"'
+                    )
+                },
+            )
+            return
+        message = _rpc(payload, hub)
+        if hub.sse_body and payload.get("method") == "tools/call":
+            encoded = json.dumps(message).encode()
+            body = b"event: message\ndata: " + encoded + b"\n\n"
+            self._send(200, body, "text/event-stream")
+            return
+        extra = {}
+        if payload.get("method") == "initialize":
+            hub.sessions += 1
+            extra["MCP-Session-Id"] = f"sess-{hub.sessions}"
+        self._send(200, json.dumps(message).encode(), extra=extra)
+
+    def _enqueue(self, hub, raw: bytes) -> None:
+        payload = json.loads(raw.decode() or "{}")
+        hub.seen.append({"method": payload.get("method"), "session": None})
+        if payload.get("id") is None:
+            return
+        hub.messages.put(json.dumps(_rpc(payload, hub)).encode())
+
+    def _legacy_stream(self, hub) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self._chunk(b"event: endpoint\ndata: /messages\n\n")
+        while not hub.stop:
+            try:
+                item = hub.messages.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            self._chunk(b"event: message\ndata: " + item + b"\n\n")
+
+    def _authorize(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        redirect = query.get("redirect_uri", [""])[0]
+        state = query.get("state", [""])[0]
+        location = redirect
+        location += "&" if "?" in redirect else "?"
+        location += urlencode({"code": "auth-code", "state": state})
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _token(self, hub, raw: bytes) -> None:
+        fields = parse_qs(raw.decode())
+        hub.grants.append(fields.get("grant_type", [""])[0])
+        hub.token_fields.append(fields)
+        if hub.fail_token:
+            body = b'{"error":"invalid_grant","access_token":"sekret-token"}'
+            self._send(400, body, "application/json")
+            return
+        kind = fields.get("grant_type", [""])[0]
+        token = "token-2" if kind == "refresh_token" else "token-1"
+        hub.tokens.add(token)
+        self._json(
+            {
+                "access_token": token,
+                "refresh_token": "refresh-1",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+        )
+
+    def _json(self, payload, status: int = 200) -> None:
+        self._send(status, json.dumps(payload).encode(), "application/json")
+
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str = "text/plain",
+        extra=None,
+    ) -> None:
+        self.send_response(status)
+        if body or content_type != "text/plain":
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _chunk(self, data: bytes) -> None:
+        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+        self.wfile.flush()
+
+    def _origin(self) -> str:
+        host, port = self.server.server_address[:2]
+        return f"http://{host}:{port}"
+
+
+def _rpc(payload: dict, hub: _Hub) -> dict:
+    pending = payload.get("id")
+    method = payload.get("method")
+    if method == "initialize":
+        version = "1999-01-01" if hub.bad_version else "2025-03-26"
+        if hub.legacy:
+            version = "2024-11-05"
+        result = {
+            "protocolVersion": version,
+            "capabilities": {},
+            "serverInfo": {"name": "remote", "version": "1"},
+            "instructions": "Use ping.",
+        }
+    elif method == "tools/list":
+        result = {"tools": [_PING]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "pong"}]}
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": pending,
+            "error": {"code": -32601, "message": "Method not found"},
+        }
+    return {"jsonrpc": "2.0", "id": pending, "result": result}
+
+
+def _serve(hub: _Hub):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RemoteHandler)
+    httpd.hub = hub
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+def _stop(httpd, hub: _Hub) -> None:
+    hub.stop = True
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _url(httpd) -> str:
+    return f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+
+
+def _remote(url: str, **kwargs):
+    return config.McpServer(name="remote", url=url, timeout=5, **kwargs)
+
+
+def _open_browser(opened):
+    def opener(url):
+        opened.append(url)
+        urllib.request.urlopen(url, timeout=5)
+        return True
+
+    return opener
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_remote_http_lists_tools_and_retries_a_dead_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    hub = _Hub()
+    hub.expire = True
+    hub.sse_body = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(
+            servers=(_remote(_url(httpd), description="Remote tools."),)
+        )
+        try:
+            assert "mcp:\n- remote: Remote tools." in registry.get_menu()
+            registry.load_skill("remote")
+            assert registry.execute("ping", {}, tmp_path) == "pong"
+            initialize = next(
+                item for item in hub.seen if item["method"] == "initialize"
+            )
+            assert initialize["params"]["protocolVersion"] == "2025-11-25"
+            listed = next(item for item in hub.seen if item["method"] == "tools/list")
+            assert listed["protocol"] == "2025-03-26"
+            assert listed["session"] == "sess-1"
+            calls = [item for item in hub.seen if item["method"] == "tools/call"]
+            assert calls[0]["session"] == "sess-1"
+            assert calls[1]["session"] == "sess-2"
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_http_falls_back_to_sse(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    hub = _Hub()
+    hub.legacy = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(servers=(_remote(_url(httpd)),))
+        try:
+            registry.load_skill("remote")
+            assert registry.execute("ping", {}, tmp_path) == "pong"
+            assert any(item["method"] == "tools/list" for item in hub.seen)
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_oauth_signs_in_refreshes_and_steps_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    opened = []
+    monkeypatch.setattr("webbrowser.open", _open_browser(opened))
+    hub = _Hub()
+    hub.auth = True
+    hub.step_up = True
+    httpd = _serve(hub)
+    try:
+        server = _remote(
+            _url(httpd),
+            oauth=config.OAuthSettings(redirect_port=_free_port(), timeout=10),
+        )
+        registry = SkillRegistry(servers=(server,))
+        try:
+            assert registry.warnings == []
+            registry.load_skill("remote")
+            assert "code_challenge_method=S256" in opened[0]
+            assert "resource=" in opened[0]
+            assert "scope=read" in opened[0]
+            assert hub.registered == 1
+            folder = tmp_path / "mcp-auth"
+            tokens = next(folder.glob("*_tokens.json"))
+            client = next(folder.glob("*_client.json"))
+            assert tokens.stat().st_mode & 0o777 == 0o600
+            assert client.stat().st_mode & 0o777 == 0o600
+            saved = json.loads(tokens.read_text())
+            saved["expires_at"] = 0
+            tokens.write_text(json.dumps(saved))
+            assert registry.execute("ping", {}, tmp_path) == "pong"
+            assert "refresh_token" in hub.grants
+            assert "scope=write" in opened[1]
+            registry.close()
+            again = SkillRegistry(servers=(server,))
+            try:
+                assert len(opened) == 2
+                assert hub.registered == 1
+            finally:
+                again.close()
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_oauth_failure_does_not_echo_the_token(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr("webbrowser.open", _open_browser([]))
+    hub = _Hub()
+    hub.auth = True
+    hub.fail_token = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(
+            servers=(
+                _remote(
+                    _url(httpd),
+                    oauth=config.OAuthSettings(redirect_port=_free_port(), timeout=10),
+                ),
+            )
+        )
+        try:
+            assert registry._clients == {}
+            assert "sekret-token" not in json.dumps(registry.warnings)
+            assert "rejected the token request" in registry.warnings[0][1]
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_static_client_id_skips_registration(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr("webbrowser.open", _open_browser([]))
+    hub = _Hub()
+    hub.auth = True
+    hub.no_register = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(
+            servers=(
+                _remote(
+                    _url(httpd),
+                    oauth=config.OAuthSettings(
+                        client_id="static-client",
+                        redirect_port=_free_port(),
+                        timeout=10,
+                    ),
+                ),
+            )
+        )
+        try:
+            registry.load_skill("remote")
+            assert hub.registered == 0
+            assert hub.token_fields[0]["client_id"] == ["static-client"]
+            assert registry.execute("ping", {}, tmp_path) == "pong"
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_oauth_false_does_not_open_a_browser(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    opened = []
+    monkeypatch.setattr("webbrowser.open", _open_browser(opened))
+    hub = _Hub()
+    hub.auth = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(
+            servers=(_remote(_url(httpd), oauth=config.OAuthSettings(enabled=False)),)
+        )
+        try:
+            assert opened == []
+            assert "401" in registry.warnings[0][1]
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_authorization_header_is_sent(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    opened = []
+    monkeypatch.setattr("webbrowser.open", _open_browser(opened))
+    hub = _Hub()
+    hub.auth = True
+    hub.tokens.add("fixed")
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(
+            servers=(_remote(_url(httpd), headers={"Authorization": "Bearer fixed"}),)
+        )
+        try:
+            registry.load_skill("remote")
+            assert opened == []
+            assert registry.execute("ping", {}, tmp_path) == "pong"
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_redirect_to_another_host_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BASE_DIR", tmp_path)
+    hub = _Hub()
+    hub.redirect = True
+    httpd = _serve(hub)
+    try:
+        registry = SkillRegistry(servers=(_remote(_url(httpd)),))
+        try:
+            assert "another host" in registry.warnings[0][1]
+        finally:
+            registry.close()
+    finally:
+        _stop(httpd, hub)
+
+
+def test_remote_url_that_is_down_is_omitted():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = config.McpServer(name="remote", url=f"http://127.0.0.1:{port}", timeout=5)
+    registry = SkillRegistry(servers=(server,))
+    try:
+        assert "remote" not in registry._clients
+        assert "not accepting connections" in registry.warnings[0][1]
+    finally:
+        registry.close()
+
+
+def test_www_authenticate_and_metadata_urls():
+    from harnh3x.mcp.oauth import (
+        authorization_server_urls,
+        canonical_resource,
+        parse_www_authenticate,
+        resource_metadata_urls,
+    )
+
+    header = (
+        'Bearer realm="mcp", resource_metadata="https://mcp.example/meta", '
+        'scope="read write", error="insufficient_scope"'
+    )
+    parsed = parse_www_authenticate(header)
+    assert parsed["resource_metadata"] == "https://mcp.example/meta"
+    assert parsed["scope"] == "read write"
+    assert parsed["error"] == "insufficient_scope"
+    assert resource_metadata_urls("https://example.com/mcp") == [
+        "https://example.com/.well-known/oauth-protected-resource/mcp",
+        "https://example.com/.well-known/oauth-protected-resource",
+    ]
+    assert authorization_server_urls("https://auth.example/tenant") == [
+        "https://auth.example/.well-known/oauth-authorization-server/tenant",
+        "https://auth.example/.well-known/openid-configuration/tenant",
+        "https://auth.example/tenant/.well-known/openid-configuration",
+    ]
+    assert (
+        canonical_resource("HTTPS://MCP.Example:443/mcp/") == "https://mcp.example/mcp"
+    )

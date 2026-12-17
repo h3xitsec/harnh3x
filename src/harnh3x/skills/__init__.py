@@ -8,7 +8,8 @@ from pathlib import Path
 import yaml
 
 from harnh3x.config import McpServer
-from harnh3x.mcp.client import McpClient, McpError, upstream_problem
+from harnh3x.mcp.client import McpClient, McpError, McpSession, upstream_problem
+from harnh3x.mcp.remote import RemoteClient
 from harnh3x.tools import TOOLS, execute_tool
 from harnh3x.tools.scope import scoped
 
@@ -274,7 +275,7 @@ class SkillRegistry:
         custom_dir: Path | None = None,
     ):
         catalog = dict(_CATALOG)
-        self._clients: dict[str, McpClient] = {}
+        self._clients: dict[str, McpSession] = {}
         # Custom skill name -> {MCP tool name: server name}.
         self._remote: dict[str, dict[str, str]] = {}
         self._active: dict[str, Skill] = {}
@@ -305,7 +306,7 @@ class SkillRegistry:
         if problem is not None:
             self.warnings.append((server.name, problem))
             return None
-        client = McpClient(server)
+        client = RemoteClient(server) if server.url else McpClient(server)
         try:
             client.connect()
         except McpError as exc:

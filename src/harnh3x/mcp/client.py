@@ -11,7 +11,12 @@ from urllib.parse import urlparse
 from harnh3x.config import McpServer
 from harnh3x.tools.paths import cap_result
 
-_PROTOCOL = "2024-11-05"
+STDIO_PROTOCOL = "2024-11-05"
+HTTP_PROTOCOL = "2025-11-25"
+SSE_PROTOCOL = "2024-11-05"
+SUPPORTED_PROTOCOLS = frozenset(
+    {HTTP_PROTOCOL, "2025-06-18", "2025-03-26", STDIO_PROTOCOL}
+)
 _BASE_ENV = ("PATH", "HOME", "USER", "LANG", "TMPDIR")
 _RESULT_HINT = "narrow the request and call the tool again"
 _PAGE_LIMIT = 20
@@ -30,6 +35,11 @@ def upstream_reachable(server: McpServer, timeout: float = _PROBE_TIMEOUT) -> bo
 
 
 def upstream_problem(server: McpServer, timeout: float = _PROBE_TIMEOUT) -> str | None:
+    if server.url:
+        parsed = urlparse(server.url.strip())
+        if not _port_open(parsed, timeout):
+            return "not accepting connections: " + _public_url(parsed)
+        return None
     failed = []
     for parsed in _http_targets(server.env):
         if not _port_open(parsed, timeout):
@@ -100,74 +110,114 @@ def child_env(extra: Mapping[str, str]) -> dict[str, str]:
     return env
 
 
-class McpClient:
+def rpc_result(message: dict, pending: int) -> object:
+    if message.get("id") != pending:
+        raise McpError("MCP server sent a response for a different request")
+    if "error" in message:
+        error = message["error"] if isinstance(message["error"], dict) else {}
+        code = error.get("code")
+        text = error.get("message") or "MCP request failed"
+        raise McpError(str(text), code if isinstance(code, int) else None)
+    return message.get("result")
+
+
+class McpSession:
+    """Handshake, tool list, and tool calls shared by stdio and remote transports."""
+
+    protocol = STDIO_PROTOCOL
+
     def __init__(self, server: McpServer):
         self.server = server
-        self.argv = (server.command, *server.args)
-        self._proc: subprocess.Popen | None = None
-        self._buf = bytearray()
-        self._stderr: list[str] = []
-        self._stderr_lock = threading.Lock()
-        self._next_id = 0
         self.server_info: dict = {}
         self.instructions = ""
         self.tools: list[dict] = []
         self.resources: list[dict] = []
+        self.protocol_version = ""
+        self._next_id = 0
 
     def alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        return False
 
     def connect(self) -> None:
         self.close()
-        self._buf = bytearray()
         self.server_info = {}
         self.instructions = ""
         self.tools = []
         self.resources = []
+        self.protocol_version = ""
         try:
-            self._spawn()
-            result = self._request(
-                "initialize",
-                {
-                    "protocolVersion": _PROTOCOL,
-                    "capabilities": {},
-                    "clientInfo": {"name": "harnh3x", "version": "0"},
-                },
-            )
-            if isinstance(result, dict):
-                instructions = result.get("instructions")
-                if isinstance(instructions, str):
-                    self.instructions = instructions
-                info = result.get("serverInfo")
-                if isinstance(info, dict):
-                    self.server_info = info
-            self._notify("notifications/initialized")
-            self.tools = self._pages("tools/list", "tools")
-            try:
-                self.resources = self._pages("resources/list", "resources")
-            except McpError as exc:
-                if exc.code == -32601:
-                    self.resources = []
-                else:
-                    raise
+            self._open()
+            self._initialize()
+            self._load_catalog()
         except Exception:
             self.close()
             raise
 
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
-        if proc is None:
-            return
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2)
-        else:
-            proc.wait(timeout=2)
+        return None
+
+    def _open(self) -> None:
+        raise McpError("MCP transport is not connected")
+
+    def _request(self, method: str, params: dict) -> object:
+        raise McpError("MCP transport is not connected")
+
+    def _notify(self, method: str) -> None:
+        raise McpError("MCP transport is not connected")
+
+    def _initialize(self) -> None:
+        result = self._request(
+            "initialize",
+            {
+                "protocolVersion": self.protocol,
+                "capabilities": {},
+                "clientInfo": {"name": "harnh3x", "version": "0"},
+            },
+        )
+        version = self.protocol
+        if isinstance(result, dict):
+            instructions = result.get("instructions")
+            if isinstance(instructions, str):
+                self.instructions = instructions
+            info = result.get("serverInfo")
+            if isinstance(info, dict):
+                self.server_info = info
+            reported = result.get("protocolVersion")
+            if isinstance(reported, str):
+                if reported not in SUPPORTED_PROTOCOLS:
+                    raise McpError(f"unsupported protocol version: {reported}")
+                version = reported
+        self.protocol_version = version
+
+    def _load_catalog(self) -> None:
+        self._notify("notifications/initialized")
+        self.tools = self._pages("tools/list", "tools")
+        try:
+            self.resources = self._pages("resources/list", "resources")
+        except McpError as exc:
+            if exc.code == -32601:
+                self.resources = []
+            else:
+                raise
+
+    def _pages(self, method: str, key: str) -> list:
+        found = []
+        cursor = None
+        for _ in range(_PAGE_LIMIT):
+            params = {}
+            if cursor:
+                params["cursor"] = cursor
+            result = self._request(method, params)
+            if not isinstance(result, dict):
+                raise McpError(f"{method} returned no object")
+            batch = result.get(key) or []
+            if not isinstance(batch, list):
+                raise McpError(f"{method} returned no list")
+            found.extend(batch)
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor:
+                return found
+        raise McpError(f"{method} did not finish")
 
     def documentation(self) -> str:
         parts = []
@@ -252,6 +302,38 @@ class McpClient:
         except McpError as exc:
             return f"Error: {exc}"
 
+
+class McpClient(McpSession):
+    def __init__(self, server: McpServer):
+        super().__init__(server)
+        self.argv = (server.command, *server.args)
+        self._proc: subprocess.Popen | None = None
+        self._buf = bytearray()
+        self._stderr: list[str] = []
+        self._stderr_lock = threading.Lock()
+
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+        else:
+            proc.wait(timeout=2)
+
+    def _open(self) -> None:
+        self._buf = bytearray()
+        self._spawn()
+
     def _spawn(self) -> None:
         with self._stderr_lock:
             self._stderr.clear()
@@ -282,25 +364,6 @@ class McpClient:
                 self._stderr.append(text)
                 if len(self._stderr) > 20:
                     del self._stderr[0]
-
-    def _pages(self, method: str, key: str) -> list:
-        found = []
-        cursor = None
-        for _ in range(_PAGE_LIMIT):
-            params = {}
-            if cursor:
-                params["cursor"] = cursor
-            result = self._request(method, params)
-            if not isinstance(result, dict):
-                raise McpError(f"{method} returned no object")
-            batch = result.get(key) or []
-            if not isinstance(batch, list):
-                raise McpError(f"{method} returned no list")
-            found.extend(batch)
-            cursor = result.get("nextCursor")
-            if not isinstance(cursor, str) or not cursor:
-                return found
-        raise McpError(f"{method} did not finish")
 
     def _request(self, method: str, params: dict) -> object:
         self._next_id += 1

@@ -586,3 +586,87 @@ def test_mcp_block_rejects_bad_shapes():
 def test_mcp_server_name_cannot_match_a_built_in_skill():
     with pytest.raises(RuntimeError, match="matches a built-in skill"):
         SkillRegistry(servers=(_mcp_server("file-ops"),))
+
+
+def test_remote_mcp_block_accepts_a_url_and_expands_headers():
+    path = Path("demo.yaml")
+    text = (
+        "mcp:\n"
+        "  github:\n"
+        "    url: https://api.githubcopilot.com/mcp/\n"
+        "    headers:\n"
+        "      Authorization: Bearer ${GITHUB_TOKEN}\n"
+        "    transport: sse-only\n"
+        "    oauth:\n"
+        "      client_id: app\n"
+        "      scope: read\n"
+        "      redirect_port: 4444\n"
+        "      timeout: 30\n"
+    )
+    _, servers, _providers = config.parse_config(text, path, {"GITHUB_TOKEN": "sekret"})
+    server = servers[0]
+    assert server.command == ""
+    assert server.url == "https://api.githubcopilot.com/mcp/"
+    assert server.headers["Authorization"] == "Bearer sekret"
+    assert server.transport == "sse-only"
+    assert server.oauth.client_id == "app"
+    assert server.oauth.scope == "read"
+    assert server.oauth.redirect_port == 4444
+    assert server.oauth.timeout == 30
+    assert server.oauth.enabled is True
+
+    disabled = (
+        "mcp:\n  sentry:\n    url: https://mcp.sentry.dev/mcp\n    oauth: false\n"
+    )
+    _, servers, _providers = config.parse_config(disabled, path, {})
+    assert servers[0].oauth.enabled is False
+    assert servers[0].transport == "http-first"
+
+    missing = "mcp:\n  github:\n    url: https://example.com/mcp\n    headers:\n      Authorization: Bearer ${GITHUB_TOKEN}\n"
+    with pytest.raises(SystemExit, match=r"headers reference unset GITHUB_TOKEN"):
+        config.parse_config(missing, path, {})
+
+
+def test_remote_mcp_block_rejects_bad_shapes():
+    path = Path("demo.yaml")
+    cases = (
+        (
+            "mcp:\n  remote:\n    command: x\n    url: https://example.com/mcp\n",
+            r"set command or url, not both",
+        ),
+        (
+            "mcp:\n  remote:\n    url: ftp://example.com/mcp\n",
+            r"url must be http or https",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://user:secret@example.com/mcp\n",
+            r"url must not include credentials",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://example.com/mcp\n    args: [a]\n",
+            r"args requires command",
+        ),
+        (
+            "mcp:\n  caido:\n    command: x\n    transport: http-only\n",
+            r"transport requires url",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://example.com/mcp\n    transport: socket\n",
+            r"transport must be http-first, sse-first, http-only, sse-only",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://example.com/mcp\n    oauth: []\n",
+            r"oauth must be a boolean or a mapping",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://example.com/mcp\n    oauth:\n      redirect_port: 0\n",
+            r"oauth.redirect_port must be a port number",
+        ),
+        (
+            "mcp:\n  remote:\n    url: https://example.com/mcp\n    headers:\n      Authorization: 1\n",
+            r"headers must be a mapping of strings",
+        ),
+    )
+    for text, match in cases:
+        with pytest.raises(SystemExit, match=match):
+            config.parse_config(text, path, {})

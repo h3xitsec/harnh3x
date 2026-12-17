@@ -80,7 +80,7 @@ An entry with no `type`, or a `type` other than `openai` or `anthropic`, is skip
 
 Other tunables use the same file: `max_turns`, `subagent_max_turns`, `compact_at`, `max_tool_result`, `fetch_timeout`, `fetch_max_bytes`, `fetch_max_redirects`, `search_max_results`, `feed_max_items`, `shell_timeout`, `shell_max_timeout`, `shell_max_output`, `list_files_max`, `search_files_max`, `pdf_max_pages`, `preview_rows`, `wikipedia_lang`, and `base_dir`. Each one also accepts `HARNH3X_` plus that name in uppercase, such as `HARNH3X_MAX_TURNS`. `shell_max_output` (default 1000000 bytes) kills a shell or Python command whose combined output passes that size and says so in the result. Startup exits with the setting's name when a count or limit is not a positive integer, when `fetch_max_redirects` is negative, when `compact_at` is not above 0 and at most 1, or when `shell_max_timeout` is below `shell_timeout`. `base_dir` defaults to `~/.harnh3x`: sessions are created under `workspaces/` inside it, and `memory.md` sits next to that directory. `HARNH3X_CONFIG` points at a different file; an empty value skips the file.
 
-MCP servers live in the same file under `mcp`. Each entry needs `command` and may set `args`, `env`, `timeout`, `description`, `instructions`, `include`, and `exclude`. `description` is the skill's menu line; without it, the menu uses the description or instructions the server sends, or else its name, version, and tool list. `instructions` is your own usage notes for that server; when the skill loads, they come after `description` and before the instructions the server sends. Harnh3x does not install the server binary. The child is started from that command when a session starts, with a minimal environment plus the `env` block, and it is not wrapped in the kernel sandbox. A server that fails to start, or whose tool names collide with a built-in tool, is left out of the menu with a warning. `unload_skill` drops the tools from the next turn and leaves the process running. A new session or quitting the process stops it.
+MCP servers live in the same file under `mcp`. A stdio entry needs `command` and may set `args`, `env`, `timeout`, `description`, `instructions`, `include`, and `exclude`. A remote entry needs `url` instead of `command`, so a hosted server does not need Node or `mcp-remote`. `url` is `http` or `https` with a host and no userinfo. It may set `headers`, `transport`, and `oauth`, plus the same timeout, description, instructions, include, and exclude. `transport` is `http-first` (try Streamable HTTP, then legacy SSE after a 404 or 405), `sse-first`, `http-only`, or `sse-only`. `headers` are sent to that server; `${VAR}` expands from the environment and an unset name fails startup. Omit `oauth`, or set it to `true`, and a 401 opens a browser for the MCP OAuth sign-in. Tokens and a dynamic client registration are stored under `~/.harnh3x/mcp-auth` (mode 0600). `oauth: false`, or an `Authorization` header, skips that sign-in. `description` is the skill's menu line; without it, the menu uses the description or instructions the server sends, or else its name, version, and tool list. `instructions` is your own usage notes for that server; when the skill loads, they come after `description` and before the instructions the server sends. Harnh3x does not install a stdio server binary. That child is started from `command` when a session starts, with a minimal environment plus the `env` block, and it is not wrapped in the kernel sandbox. A remote entry does not start a child. A server that fails to start, or whose tool names collide with a built-in tool, is left out of the menu with a warning. `unload_skill` drops the tools from the next turn and leaves a stdio process running. A new session or quitting the process stops it.
 
 ```yaml
 mcp:
@@ -92,7 +92,18 @@ mcp:
       CAIDO_ACCESS_TOKEN: "..."
 ```
 
-Install [caido-mcp-server](https://github.com/c0tton-fluff/caido-mcp-server) yourself and put the local Caido access token in `env`. Leave `CAIDO_ALLOW_SENSITIVE_HEADERS` unset unless you need real credential headers in tool output. Another server is another key under `mcp`. Environment variables do not override this block. An MCP skill is omitted when an `http` or `https` URL in its `env` is not accepting connections.
+Install [caido-mcp-server](https://github.com/c0tton-fluff/caido-mcp-server) yourself and put the local Caido access token in `env`. Leave `CAIDO_ALLOW_SENSITIVE_HEADERS` unset unless you need real credential headers in tool output. Another server is another key under `mcp`. Environment variables do not override this block. An MCP skill is omitted when an `http` or `https` URL in its `env`, or a remote entry's `url`, is not accepting connections.
+
+```yaml
+mcp:
+  github:
+    url: https://api.githubcopilot.com/mcp/
+  sentry:
+    url: https://mcp.sentry.dev/mcp
+    headers:
+      Authorization: Bearer ${SENTRY_TOKEN}
+    oauth: false
+```
 
 The built-in model is `qwen3.5-128k` when nothing else sets it.
 

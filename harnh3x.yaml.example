@@ -72,3 +72,11 @@ model: ollama/model_name
 #     #   Check scope before testing a host. Record confirmed issues as findings.
 #     #   Do not invent cookie or token values the tool did not return.
 #     #   To call a public JSON API with no proxy, use the http skill.
+#   github:
+#     url: https://api.githubcopilot.com/mcp/
+#   sentry:
+#     url: https://mcp.sentry.dev/mcp
+#     headers:
+#       Authorization: Bearer ${SENTRY_TOKEN}
+#     oauth: false
+#     # transport: http-first
