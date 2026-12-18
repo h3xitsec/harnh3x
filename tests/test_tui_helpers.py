@@ -10,6 +10,7 @@ from textual.app import App
 
 from harnh3x import CacheRound, is_failure_answer, matching_commands
 from harnh3x.agent import ModelRef, ProviderModels
+from harnh3x.commands import dispatch, help_lines
 from harnh3x.tui import (
     MENTION_ROWS,
     Mention,
@@ -109,6 +110,21 @@ def test_slash_hint_lists_matching_commands():
     assert matching_commands("/a\nb") == []
     assert slash_hint(matching_commands("/e")) == "/export  /exit · Tab completes"
     assert slash_hint(matching_commands("/det")).startswith("/details  hide or show")
+    assert [command.name for command in matching_commands("/mcp li")] == ["mcp list"]
+    listed = matching_commands("/mcp li")[0]
+    assert f"/{listed.name}" + (" " if listed.takes_argument else "") == "/mcp list"
+    fetched = matching_commands("/mcp g")[0]
+    assert f"/{fetched.name}" + (" " if fetched.takes_argument else "") == "/mcp get "
+    assert matching_commands("/mcp get name") == []
+    help_text = "\n".join(help_lines())
+    assert "/mcp " in help_text
+    assert "/mcp get" in help_text
+    assert "/mcp delete" in help_text
+    seen = []
+    dispatch("mcp", "", {"mcp": seen.append}, seen.append)
+    assert seen == [""]
+    dispatch("export", "", {"export": seen.append}, seen.append)
+    assert seen[-1].startswith("Usage: /export")
 
 
 def test_mention_token_stops_at_whitespace_and_finished_quotes():

@@ -6,11 +6,13 @@ from types import SimpleNamespace
 
 from helpers import _banner_text, _export_messages, _past_workspace, _write_transcript
 from textual import events
-from textual.widgets import Rule
+from textual.widgets import Input, Rule
 
 from harnh3x import __version__, agent, config
 from harnh3x.agent import ProviderModels
-from harnh3x.config import Provider
+from harnh3x.config import McpServer, Provider
+from harnh3x.mcp.admin import McpResult
+from harnh3x.skills import SkillRegistry
 from harnh3x.tui import (
     EXPORT_USAGE,
     AgentAnswer,
@@ -26,6 +28,8 @@ from harnh3x.tui import (
     HarnessApp,
     HarnessScreen,
     HelpScreen,
+    McpAddScreen,
+    McpScreen,
     OneShotApp,
     ResumeOptions,
     ResumeScreen,
@@ -225,6 +229,8 @@ def test_help_command_lists_commands_and_hotkeys():
             )
             assert "/details" in shown
             assert "/new" in shown
+            assert "/mcp get" in shown
+            assert "/mcp delete" in shown
             assert "Use Option as Meta key" in shown
             frame = app.screen.query_one("#help-frame")
             assert frame.border_subtitle == "Escape to close"
@@ -2561,5 +2567,101 @@ def test_panels_toggle_from_the_keyboard_and_clicks_keep_focus():
             assert not thinking.expanded
             await pilot.press("space")
             assert thinking.expanded
+
+    asyncio.run(drive())
+
+
+def test_mcp_list_opens_the_server_box(monkeypatch):
+    monkeypatch.setattr(
+        config,
+        "MCP_SERVERS",
+        (McpServer(name="caido", command="tool"),),
+    )
+
+    def tools(name):
+        if name == "caido":
+            return ("list", "send")
+        return None
+
+    session = SimpleNamespace(
+        workspace="ws",
+        model="m",
+        messages=[],
+        skills=SimpleNamespace(warnings=[], skill_tools=tools),
+    )
+    app = HarnessApp(session, lambda *args, **kwargs: "", show_tools=True)
+
+    async def drive():
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press(*"/mcp list", "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, McpScreen)
+            shown = str(app.screen.query_one("#mcp-box").content)
+            assert "caido" in shown
+            assert "2 tools" in shown
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, McpScreen)
+            await pilot.press(*"/mcp", "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, McpScreen)
+
+    asyncio.run(drive())
+
+
+def test_mcp_tab_completes_a_subcommand():
+    session = SimpleNamespace(workspace="ws", model="m", messages=[])
+    app = HarnessApp(session, lambda *args, **kwargs: "", show_tools=True)
+
+    async def drive():
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press(*"/mcp li", "tab")
+            composer = app.query_one(Composer)
+            assert composer.text == "/mcp list"
+            composer.load_text("")
+            await pilot.pause()
+            await pilot.press(*"/mcp g", "tab")
+            assert composer.text == "/mcp get "
+
+    asyncio.run(drive())
+
+
+def test_mcp_add_form_keeps_a_bad_name_and_notes_the_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "MCP_SERVERS", ())
+    added = []
+
+    def fake_add(session, draft):
+        added.append(draft)
+        return McpResult(f"Added {draft.name} with 2 tools.")
+
+    monkeypatch.setattr("harnh3x.tui.app.add_server", fake_add)
+    session = SimpleNamespace(
+        workspace=tmp_path,
+        model="m",
+        messages=[],
+        skills=SkillRegistry(),
+    )
+    app = HarnessApp(session, lambda *args, **kwargs: "", show_tools=True)
+
+    async def drive():
+        async with app.run_test(size=(80, 30)) as pilot:
+            await pilot.press(*"/mcp add", "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, McpAddScreen)
+            app.screen.query_one("#mcp-name", Input).value = "Bad"
+            app.screen.query_one("#mcp-command", Input).value = "echo"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, McpAddScreen)
+            assert "invalid server name" in str(
+                app.screen.query_one("#mcp-add-error").content
+            )
+            app.screen.query_one("#mcp-name", Input).value = "widgets"
+            app.screen.query_one("#mcp-command", Input).value = "npx -y some-server"
+            await pilot.press("enter")
+            await _wait_for(pilot, lambda: "Added widgets" in app.transcript_plain())
+            assert added[0].name == "widgets"
+            assert added[0].command == "npx"
+            assert added[0].args == ("-y", "some-server")
 
     asyncio.run(drive())

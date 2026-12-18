@@ -2,8 +2,9 @@ import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -39,21 +40,49 @@ _SERVER_FIELDS = {
     "instructions",
     "include",
     "exclude",
+    "enabled",
+    "url",
+    "headers",
+    "transport",
+    "oauth",
 }
+_URL_FIELDS = {"headers", "transport", "oauth"}
+_COMMAND_FIELDS = {"args", "env"}
+_TRANSPORTS = ("http-first", "sse-first", "http-only", "sse-only")
+_OAUTH_FIELDS = {"client_id", "client_secret", "scope", "redirect_port", "timeout"}
+_HEADER_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DEFAULT_MCP_TIMEOUT = 60
+_DEFAULT_OAUTH_TIMEOUT = 180
+
+
+@dataclass(frozen=True)
+class OAuthSettings:
+    """Browser sign-in for a remote MCP server. `enabled` is false for `oauth: false`."""
+
+    client_id: str = ""
+    client_secret: str = ""
+    scope: str = ""
+    redirect_port: int | None = None
+    timeout: int = _DEFAULT_OAUTH_TIMEOUT
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
 class McpServer:
     name: str
-    command: str
-    args: tuple[str, ...]
-    env: Mapping[str, str]
+    command: str = ""
+    args: tuple[str, ...] = ()
+    env: Mapping[str, str] = field(default_factory=dict)
     timeout: int = _DEFAULT_MCP_TIMEOUT
     description: str = ""
     instructions: str = ""
     include: tuple[str, ...] | None = None
     exclude: tuple[str, ...] = ()
+    url: str = ""
+    headers: Mapping[str, str] = field(default_factory=dict)
+    transport: str = "http-first"
+    oauth: OAuthSettings = field(default_factory=OAuthSettings)
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -142,7 +171,9 @@ def config_location(
 
 
 def parse_config(
-    text: str, path: Path
+    text: str,
+    path: Path,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, object], tuple[McpServer, ...], Providers]:
     try:
         loaded = yaml.safe_load(text)
@@ -152,6 +183,7 @@ def parse_config(
         loaded = {}
     if not isinstance(loaded, dict):
         raise SystemExit(f"{path}: expected a mapping")
+    env = os.environ if environ is None else environ
     values: dict[str, object] = {}
     servers: list[McpServer] = []
     providers = Providers()
@@ -159,7 +191,7 @@ def parse_config(
         if not isinstance(key, str):
             raise SystemExit(f"{path}: expected a string key")
         if key == "mcp":
-            servers = _parse_mcp(raw, path)
+            servers = _parse_mcp(raw, path, env)
             continue
         if key == "providers":
             providers = _parse_providers(raw, path)
@@ -277,7 +309,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> dict[str, object]
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise SystemExit(f"{path}: {exc.strerror}") from None
-    values, servers, providers = parse_config(text, path)
+    values, servers, providers = parse_config(text, path, env)
     return _with_blocks(resolve_settings(values, env, path), servers, providers)
 
 
@@ -386,7 +418,7 @@ def _provider_string(block: dict, key: str, origin: str) -> str | None:
     return value.strip()
 
 
-def _parse_mcp(raw: object, path: Path) -> list[McpServer]:
+def _parse_mcp(raw: object, path: Path, environ: Mapping[str, str]) -> list[McpServer]:
     if raw is None:
         return []
     if not isinstance(raw, dict):
@@ -402,11 +434,12 @@ def _parse_mcp(raw: object, path: Path) -> list[McpServer]:
         unknown = [key for key in block if key not in _SERVER_FIELDS]
         if unknown:
             raise SystemExit(f"{origin}: unknown setting {unknown[0]}")
-        command = block.get("command")
-        if not isinstance(command, str) or not command.strip():
+        has_command = "command" in block
+        has_url = "url" in block
+        if has_command and has_url:
+            raise SystemExit(f"{origin}: set command or url, not both")
+        if not has_command and not has_url:
             raise SystemExit(f"{origin}: command is required")
-        args = _string_list(block.get("args", []), origin, "args")
-        env = _string_map(block.get("env", {}), origin)
         timeout = block.get("timeout", _DEFAULT_MCP_TIMEOUT)
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
             raise SystemExit(f"{origin}: timeout must be a positive integer")
@@ -416,10 +449,44 @@ def _parse_mcp(raw: object, path: Path) -> list[McpServer]:
         instructions = block.get("instructions", "")
         if not isinstance(instructions, str):
             raise SystemExit(f"{origin}: instructions must be a string")
+        enabled = True
+        if "enabled" in block:
+            enabled_raw = block["enabled"]
+            if not isinstance(enabled_raw, bool):
+                raise SystemExit(f"{origin}: enabled must be a boolean")
+            enabled = enabled_raw
         include = None
         if "include" in block:
             include = tuple(_string_list(block.get("include"), origin, "include"))
         exclude = tuple(_string_list(block.get("exclude", []), origin, "exclude"))
+        if has_url:
+            for key in _COMMAND_FIELDS:
+                if key in block:
+                    raise SystemExit(f"{origin}: {key} requires command")
+            servers.append(
+                McpServer(
+                    name=name,
+                    url=_mcp_url(block.get("url"), origin),
+                    headers=_header_map(block.get("headers", {}), origin, environ),
+                    transport=_mcp_transport(block, origin),
+                    oauth=_parse_oauth(block.get("oauth", True), origin),
+                    timeout=timeout,
+                    description=description,
+                    instructions=instructions,
+                    include=include,
+                    exclude=exclude,
+                    enabled=enabled,
+                )
+            )
+            continue
+        for key in _URL_FIELDS:
+            if key in block:
+                raise SystemExit(f"{origin}: {key} requires url")
+        command = block.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise SystemExit(f"{origin}: command is required")
+        args = _string_list(block.get("args", []), origin, "args")
+        env = _string_map(block.get("env", {}), origin)
         servers.append(
             McpServer(
                 name=name,
@@ -431,9 +498,106 @@ def _parse_mcp(raw: object, path: Path) -> list[McpServer]:
                 instructions=instructions,
                 include=include,
                 exclude=exclude,
+                enabled=enabled,
             )
         )
     return servers
+
+
+def _mcp_url(raw: object, origin: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise SystemExit(f"{origin}: url must be a non-empty string")
+    text = raw.strip()
+    parsed = urlsplit(text)
+    if parsed.scheme not in {"http", "https"}:
+        raise SystemExit(f"{origin}: url must be http or https")
+    if parsed.username or parsed.password:
+        raise SystemExit(f"{origin}: url must not include credentials")
+    if not parsed.hostname:
+        raise SystemExit(f"{origin}: url host is required")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise SystemExit(f"{origin}: url port is invalid") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise SystemExit(f"{origin}: url port is invalid")
+    return text
+
+
+def _mcp_transport(block: dict, origin: str) -> str:
+    transport = block.get("transport", "http-first")
+    if not isinstance(transport, str) or transport not in _TRANSPORTS:
+        names = ", ".join(_TRANSPORTS)
+        raise SystemExit(f"{origin}: transport must be {names}")
+    return transport
+
+
+def _parse_oauth(raw: object, origin: str) -> OAuthSettings:
+    if raw is True:
+        return OAuthSettings()
+    if raw is False:
+        return OAuthSettings(enabled=False)
+    if not isinstance(raw, dict):
+        raise SystemExit(f"{origin}: oauth must be a boolean or a mapping")
+    unknown = [key for key in raw if key not in _OAUTH_FIELDS]
+    if unknown:
+        raise SystemExit(f"{origin}: unknown oauth setting {unknown[0]}")
+    client_id = _oauth_string(raw, "client_id", origin)
+    client_secret = _oauth_string(raw, "client_secret", origin)
+    scope = _oauth_string(raw, "scope", origin)
+    redirect_port = None
+    if "redirect_port" in raw:
+        port = raw["redirect_port"]
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 1 <= port <= 65535
+        ):
+            raise SystemExit(f"{origin}: oauth.redirect_port must be a port number")
+        redirect_port = port
+    timeout = raw.get("timeout", _DEFAULT_OAUTH_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise SystemExit(f"{origin}: oauth.timeout must be a positive integer")
+    return OAuthSettings(
+        client_id=client_id,
+        client_secret=client_secret,
+        scope=scope,
+        redirect_port=redirect_port,
+        timeout=timeout,
+    )
+
+
+def _oauth_string(block: dict, key: str, origin: str) -> str:
+    if key not in block:
+        return ""
+    value = block[key]
+    if not isinstance(value, str) or not value.strip():
+        raise SystemExit(f"{origin}: oauth.{key} must be a non-empty string")
+    return value.strip()
+
+
+def _header_map(raw: object, origin: str, environ: Mapping[str, str]) -> dict[str, str]:
+    headers = _string_map(raw, origin, "headers")
+    return {
+        key: _expand_header(value, origin, environ) for key, value in headers.items()
+    }
+
+
+def _expand_header(value: str, origin: str, environ: Mapping[str, str]) -> str:
+    missing: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        found = environ.get(name)
+        if found is None or found == "":
+            missing.append(name)
+            return ""
+        return found
+
+    expanded = _HEADER_VAR.sub(replace, value)
+    if missing:
+        raise SystemExit(f"{origin}: headers reference unset {missing[0]}")
+    return expanded
 
 
 def _string_list(raw: object, origin: str, label: str) -> list[str]:
@@ -444,17 +608,17 @@ def _string_list(raw: object, origin: str, label: str) -> list[str]:
     return list(raw)
 
 
-def _string_map(raw: object, origin: str) -> dict[str, str]:
+def _string_map(raw: object, origin: str, label: str = "env") -> dict[str, str]:
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise SystemExit(f"{origin}: env must be a mapping of strings")
-    env = {}
+        raise SystemExit(f"{origin}: {label} must be a mapping of strings")
+    mapped = {}
     for key, value in raw.items():
         if not isinstance(key, str) or not isinstance(value, str):
-            raise SystemExit(f"{origin}: env must be a mapping of strings")
-        env[key] = value
-    return env
+            raise SystemExit(f"{origin}: {label} must be a mapping of strings")
+        mapped[key] = value
+    return mapped
 
 
 def _present(value: str | None) -> str | None:

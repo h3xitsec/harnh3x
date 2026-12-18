@@ -34,9 +34,20 @@ from harnh3x.agent import (
     model_label,
     parse_command,
 )
-from harnh3x.commands import NO_EXPORT, dispatch, matching_commands
+from harnh3x.commands import NO_EXPORT, dispatch, matching_commands, parse_mcp
 from harnh3x.config import COMPACT_AT
 from harnh3x.failures import is_failure_answer
+from harnh3x.mcp.admin import (
+    McpDraft,
+    McpResult,
+    add_server,
+    delete_server,
+    disable_server,
+    enable_server,
+    get_text,
+    list_text,
+    prepare_server,
+)
 from harnh3x.tools.process import kill_children
 from harnh3x.tui.export import (
     export_base,
@@ -60,6 +71,8 @@ from harnh3x.tui.modals import (
     ContinueScreen,
     ExportPathScreen,
     HelpScreen,
+    McpAddScreen,
+    McpScreen,
     SkillsScreen,
     WarningScreen,
 )
@@ -913,9 +926,74 @@ class HarnessApp(App):
             "compact": lambda _rest: self._start_compact(),
             "export": self._start_export,
             "details": lambda _rest: self.action_toggle_trace(),
+            "mcp": self._mcp,
             "exit": lambda _rest: self.action_quit(),
         }
         dispatch(name, rest, handlers, self._error_note)
+
+    def _mcp(self, rest: str) -> None:
+        parsed = parse_mcp(rest)
+        if isinstance(parsed, str):
+            self._error_note(parsed)
+            return
+        sub, arg = parsed
+        if sub == "list":
+            self._show_mcp("MCP servers", list_text(self.session.skills))
+            return
+        if sub == "get":
+            text = get_text(self.session.skills, arg)
+            if text.startswith("No MCP server "):
+                self._error_note(text)
+                return
+            self._show_mcp(arg, text)
+            return
+        if sub == "add":
+            self.push_screen(McpAddScreen(self._check_mcp_draft), self._on_mcp_add)
+            return
+        phase = "Connecting MCP…" if sub == "enable" else "Updating MCP…"
+        actions = {
+            "disable": disable_server,
+            "enable": enable_server,
+            "delete": delete_server,
+        }
+        self._run_mcp(lambda: actions[sub](self.session, arg), phase)
+
+    def _show_mcp(self, title: str, text: str) -> None:
+        self.push_screen(McpScreen(title, text), lambda _result: self._focus_composer())
+
+    def _check_mcp_draft(self, draft: McpDraft) -> str | None:
+        _server, error = prepare_server(self.session.skills, draft)
+        return error
+
+    def _on_mcp_add(self, draft: McpDraft | None) -> None:
+        if draft is None:
+            self._focus_composer()
+            return
+        self._run_mcp(lambda: add_server(self.session, draft), "Connecting MCP…")
+
+    def _run_mcp(self, work: Callable[[], McpResult], phase: str) -> None:
+        composer = self.query_one(Composer)
+        composer.disabled = True
+        self._begin_busy(phase)
+
+        def finish() -> None:
+            try:
+                result = work()
+            except Exception as exc:
+                result = McpResult(str(exc), error=True)
+            self._from_thread(self._mcp_done, result)
+
+        self._spawn(finish)
+
+    def _mcp_done(self, result: McpResult) -> None:
+        if self._quitting:
+            return
+        self._end_busy()
+        composer = self.query_one(Composer)
+        composer.disabled = False
+        self._refresh_status()
+        self._note(result.text, error=result.error)
+        self._focus_composer()
 
     def _start_compact(self) -> None:
         composer = self.query_one(Composer)

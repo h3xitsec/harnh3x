@@ -17,8 +17,20 @@ from harnh3x.agent import (
     run,
     session_label,
 )
-from harnh3x.commands import DETAILS_PLAIN, NO_EXPORT, dispatch, help_lines
+from harnh3x.commands import DETAILS_PLAIN, NO_EXPORT, dispatch, help_lines, parse_mcp
 from harnh3x.config import MODEL, require_api_settings
+from harnh3x.mcp.admin import (
+    McpDraft,
+    add_server,
+    delete_server,
+    disable_server,
+    enable_server,
+    get_text,
+    list_text,
+    name_error,
+    split_command,
+    url_error,
+)
 from harnh3x.tui import (
     YOLO_PLAIN,
     answer_preview,
@@ -343,6 +355,120 @@ def _export_answers(session, rest: str) -> None:
     print(f"Exported to {path}")
 
 
+def _read_prompt(label: str) -> str | None:
+    try:
+        return input(label).strip()
+    except EOFError:
+        return None
+
+
+def prompt_mcp_server(registry) -> McpDraft | None:
+    """Ask for a name, stdio or url, the command line or URL, and a description.
+
+    A blank name or end of input cancels. An invalid field is asked again.
+    """
+    name = _ask_mcp_name(registry)
+    if name is None:
+        return None
+    kind = _ask_mcp_kind()
+    if kind is None:
+        return None
+    if kind == "stdio":
+        command = _ask_mcp_command()
+        if command is None:
+            return None
+        program, args = command
+        url = ""
+    else:
+        url = _ask_mcp_url()
+        if url is None:
+            return None
+        program, args = "", ()
+    description = _read_prompt("Description (optional): ")
+    if description is None:
+        return None
+    return McpDraft(
+        name=name,
+        command=program,
+        args=args,
+        url=url,
+        description=description,
+    )
+
+
+def _ask_mcp_name(registry) -> str | None:
+    while True:
+        name = _read_prompt("Server name: ")
+        if name is None or name == "":
+            return None
+        error = name_error(registry, name)
+        if error:
+            print(error)
+            continue
+        return name
+
+
+def _ask_mcp_kind() -> str | None:
+    while True:
+        kind = _read_prompt("Type (stdio or url): ")
+        if kind is None:
+            return None
+        kind = kind.lower()
+        if kind in {"stdio", "url"}:
+            return kind
+        print("Type must be stdio or url.")
+
+
+def _ask_mcp_command() -> tuple[str, tuple[str, ...]] | None:
+    while True:
+        line = _read_prompt("Command: ")
+        if line is None:
+            return None
+        split = split_command(line)
+        if isinstance(split, str):
+            print(split)
+            continue
+        return split
+
+
+def _ask_mcp_url() -> str | None:
+    while True:
+        url = _read_prompt("URL: ")
+        if url is None:
+            return None
+        error = url_error(url)
+        if error:
+            print(error)
+            continue
+        return url
+
+
+def _mcp_command(session, rest: str) -> None:
+    parsed = parse_mcp(rest)
+    if isinstance(parsed, str):
+        print(parsed)
+        return
+    sub, arg = parsed
+    if sub == "list":
+        print(list_text(session.skills))
+        return
+    if sub == "get":
+        print(get_text(session.skills, arg))
+        return
+    if sub == "add":
+        draft = prompt_mcp_server(session.skills)
+        if draft is None:
+            return
+        print(add_server(session, draft).text)
+        return
+    actions = {
+        "disable": disable_server,
+        "enable": enable_server,
+        "delete": delete_server,
+    }
+    print(actions[sub](session, arg).text)
+
+
 def _handle_command(session, name: str, rest: str, *, answer_only: bool) -> bool:
     """Run one slash command at the plain prompt. True means quit."""
     handlers = {
@@ -352,6 +478,7 @@ def _handle_command(session, name: str, rest: str, *, answer_only: bool) -> bool
         "compact": lambda _rest: print(compact_session(session)),
         "export": lambda rest: _export_answers(session, rest),
         "details": lambda _rest: print(DETAILS_PLAIN),
+        "mcp": lambda rest: _mcp_command(session, rest),
         "exit": lambda _rest: True,
     }
     return dispatch(name, rest, handlers, print) is True

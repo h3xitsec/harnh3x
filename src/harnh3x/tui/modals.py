@@ -1,8 +1,8 @@
-"""Modal overlays: the export path prompt, the max-turns prompt, the help box, the skill list, prompt-cache details, and warning details."""
+"""Modal overlays: the export path prompt, the max-turns prompt, the help box, the skill list, MCP servers, prompt-cache details, and warning details."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -12,11 +12,12 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Input, Static
+from textual.widgets import Input, RadioButton, RadioSet, Static
 
 from harnh3x.agent import CacheRound
 from harnh3x.commands import help_lines
 from harnh3x.config import MAX_TURNS
+from harnh3x.mcp.admin import McpDraft, split_command
 from harnh3x.tui.status import CACHE_LOW, cache_share
 
 _HOTKEYS = """\
@@ -331,3 +332,144 @@ class WarningScreen(BackdropCloses, ModalScreen):
 
     def action_close(self) -> None:
         self.dismiss()
+
+
+class McpScreen(BackdropCloses, ModalScreen):
+    """Scrollable list or detail text for one `/mcp` command."""
+
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("escape", "close", "Close", priority=True),
+    ]
+    DEFAULT_CSS = _FRAME_CSS.format(
+        screen="McpScreen", frame="mcp-frame", border="$secondary"
+    )
+
+    def __init__(self, title: str, text: str) -> None:
+        super().__init__()
+        self.title = title
+        self.text = text
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="mcp-frame"):
+            yield Static(self.text, id="mcp-box", markup=False)
+
+    def on_mount(self) -> None:
+        frame = self.query_one("#mcp-frame", VerticalScroll)
+        frame.border_title = self.title
+        frame.border_subtitle = CLOSE_HINT
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+
+class McpAddScreen(ModalScreen[McpDraft | None]):
+    """Ask for a name, stdio or url, the command line or URL, and a description."""
+
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("escape", "cancel", "Cancel", priority=True),
+    ]
+    DEFAULT_CSS = """
+    McpAddScreen {
+        align: center middle;
+    }
+    #mcp-add-box {
+        width: 72;
+        height: auto;
+        max-height: 90%;
+        border: round $secondary;
+        padding: 1 2;
+        background: $surface;
+    }
+    #mcp-kind {
+        height: auto;
+    }
+    #mcp-add-error {
+        color: $error;
+        height: auto;
+    }
+    #mcp-add-hint {
+        color: $text-muted;
+    }
+    """
+
+    def __init__(self, check: Callable[[McpDraft], str | None]) -> None:
+        super().__init__()
+        self.check = check
+        self._stdio = True
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="mcp-add-box"):
+            yield Static("Name", markup=False)
+            yield Input(placeholder="server-name", id="mcp-name")
+            yield Static("Type", markup=False)
+            with RadioSet(id="mcp-kind"):
+                yield RadioButton("stdio", id="mcp-kind-stdio", value=True)
+                yield RadioButton("url", id="mcp-kind-url")
+            yield Static("Command", id="mcp-command-label", markup=False)
+            yield Input(placeholder="command and arguments", id="mcp-command")
+            yield Static("URL", id="mcp-url-label", markup=False)
+            yield Input(placeholder="https://example.com/mcp", id="mcp-url")
+            yield Static("Description (optional)", markup=False)
+            yield Input(placeholder="What this server does", id="mcp-description")
+            yield Static("", id="mcp-add-error", markup=False)
+            yield Static("Enter adds, Escape cancels", id="mcp-add-hint", markup=False)
+
+    def on_mount(self) -> None:
+        box = self.query_one("#mcp-add-box", Vertical)
+        box.border_title = "Add MCP server"
+        self._show_stdio(True)
+        self.query_one("#mcp-add-error", Static).display = False
+        self.query_one("#mcp-name", Input).focus()
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        self._stdio = event.pressed.id == "mcp-kind-stdio"
+        if self.is_mounted:
+            self._show_stdio(self._stdio)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._submit()
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def _show_stdio(self, stdio: bool) -> None:
+        self.query_one("#mcp-command-label").display = stdio
+        self.query_one("#mcp-command").display = stdio
+        self.query_one("#mcp-url-label").display = not stdio
+        self.query_one("#mcp-url").display = not stdio
+
+    def _show_error(self, text: str) -> None:
+        error = self.query_one("#mcp-add-error", Static)
+        error.update(text)
+        error.display = True
+
+    def _draft(self) -> McpDraft | str:
+        name = self.query_one("#mcp-name", Input).value.strip()
+        if not name:
+            return "Server name is required."
+        description = self.query_one("#mcp-description", Input).value.strip()
+        if self._stdio:
+            split = split_command(self.query_one("#mcp-command", Input).value.strip())
+            if isinstance(split, str):
+                return split
+            command, args = split
+            return McpDraft(
+                name=name, command=command, args=args, description=description
+            )
+        return McpDraft(
+            name=name,
+            url=self.query_one("#mcp-url", Input).value.strip(),
+            description=description,
+        )
+
+    def _submit(self) -> None:
+        built = self._draft()
+        if isinstance(built, str):
+            self._show_error(built)
+            return
+        error = self.check(built)
+        if error:
+            self._show_error(error)
+            return
+        self.dismiss(built)

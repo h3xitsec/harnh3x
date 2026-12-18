@@ -236,6 +236,49 @@ def test_plain_help_lists_commands(monkeypatch, capsys, tmp_path):
     assert "Usage: /exit" in output
 
 
+def test_plain_mcp_lists_and_shows_one_server(monkeypatch, capsys, tmp_path):
+    cli = _load_cli()
+    monkeypatch.setattr(cli, "_tty", lambda: False)
+
+    def tools(name):
+        if name == "caido":
+            return ("caido_list_requests",)
+        return None
+
+    def details(name):
+        if name == "caido":
+            return (("caido_list_requests", "List requests"),)
+        return None
+
+    session = SimpleNamespace(
+        workspace=tmp_path,
+        model="m",
+        messages=[],
+        skills=SimpleNamespace(
+            warnings=[],
+            skill_tools=tools,
+            skill_tool_details=details,
+        ),
+        sync_prompt=lambda: None,
+    )
+    monkeypatch.setattr(cli, "Session", lambda **kwargs: session)
+    monkeypatch.setattr(
+        config,
+        "MCP_SERVERS",
+        (config.McpServer(name="caido", command="tool", description="Proxy."),),
+    )
+    answers = iter(["/mcp", "/mcp get caido", "/mcp add extra", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    cli.main([])
+
+    output = capsys.readouterr().out
+    assert "1 tool" in output
+    assert "List requests" in output
+    assert "Proxy." in output
+    assert "Usage: /mcp list" in output
+
+
 def test_plain_details_and_new_commands(monkeypatch, capsys, tmp_path):
     cli = _load_cli()
     monkeypatch.setattr(cli, "_tty", lambda: False)
