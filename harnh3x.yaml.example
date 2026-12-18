@@ -62,6 +62,7 @@ model: ollama/model_name
 #     # Leave CAIDO_ALLOW_SENSITIVE_HEADERS unset unless an engagement
 #     # needs real Authorization, Cookie, and API key values in tool output.
 #     # timeout: 60
+#     # enabled: false
 #     include: [caido_list_requests]
 #     # Without description, the menu line comes from the server.
 #     # description: Browse and replay HTTP traffic in the local Caido proxy.

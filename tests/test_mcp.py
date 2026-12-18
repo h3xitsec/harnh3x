@@ -1094,3 +1094,43 @@ def test_www_authenticate_and_metadata_urls():
     assert (
         canonical_resource("HTTPS://MCP.Example:443/mcp/") == "https://mcp.example/mcp"
     )
+
+
+def test_disabled_mcp_server_is_not_started():
+    registry = SkillRegistry(servers=(_mcp_server(enabled=False),))
+    try:
+        assert registry.skill_tools("caido") is None
+        assert registry.warnings == []
+        assert "caido" not in registry.get_menu()
+    finally:
+        registry.close()
+
+
+def test_attach_and_detach_one_mcp_server():
+    registry = SkillRegistry()
+    try:
+        assert registry.attach(_mcp_server()) is None
+        assert "caido_list_requests" in (registry.skill_tools("caido") or ())
+        details = registry.skill_tool_details("caido") or ()
+        assert ("caido_list_requests", "List requests") in details
+        assert "- caido:" in registry.get_menu()
+        registry.load_skill("caido")
+        registry.detach("caido")
+        assert registry.skill_tools("caido") is None
+        assert "caido" not in registry.loaded_names()
+        assert registry.warnings == []
+        assert "- caido:" not in registry.get_menu()
+    finally:
+        registry.close()
+
+
+def test_attach_reports_a_missing_command():
+    registry = SkillRegistry()
+    try:
+        reason = registry.attach(_mcp_server(command="missing-mcp-binary", args=()))
+        assert reason is not None
+        assert "not found" in reason
+        assert registry.skill_tools("caido") is None
+        assert registry.warnings
+    finally:
+        registry.close()

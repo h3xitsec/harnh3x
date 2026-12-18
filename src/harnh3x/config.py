@@ -40,6 +40,7 @@ _SERVER_FIELDS = {
     "instructions",
     "include",
     "exclude",
+    "enabled",
     "url",
     "headers",
     "transport",
@@ -81,6 +82,7 @@ class McpServer:
     headers: Mapping[str, str] = field(default_factory=dict)
     transport: str = "http-first"
     oauth: OAuthSettings = field(default_factory=OAuthSettings)
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -447,6 +449,12 @@ def _parse_mcp(raw: object, path: Path, environ: Mapping[str, str]) -> list[McpS
         instructions = block.get("instructions", "")
         if not isinstance(instructions, str):
             raise SystemExit(f"{origin}: instructions must be a string")
+        enabled = True
+        if "enabled" in block:
+            enabled_raw = block["enabled"]
+            if not isinstance(enabled_raw, bool):
+                raise SystemExit(f"{origin}: enabled must be a boolean")
+            enabled = enabled_raw
         include = None
         if "include" in block:
             include = tuple(_string_list(block.get("include"), origin, "include"))
@@ -467,6 +475,7 @@ def _parse_mcp(raw: object, path: Path, environ: Mapping[str, str]) -> list[McpS
                     instructions=instructions,
                     include=include,
                     exclude=exclude,
+                    enabled=enabled,
                 )
             )
             continue
@@ -489,6 +498,7 @@ def _parse_mcp(raw: object, path: Path, environ: Mapping[str, str]) -> list[McpS
                 instructions=instructions,
                 include=include,
                 exclude=exclude,
+                enabled=enabled,
             )
         )
     return servers

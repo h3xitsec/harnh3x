@@ -286,6 +286,8 @@ class SkillRegistry:
                     f"mcp server '{server.name}' matches a built-in skill"
                 )
         for server in servers:
+            if not server.enabled:
+                continue
             skill = self._handshake(server)
             if skill is not None:
                 catalog[server.name] = skill
@@ -418,6 +420,69 @@ class SkillRegistry:
         if skill is None:
             return None
         return tuple(tool["function"]["name"] for tool in skill.tools)
+
+    def skill_tool_details(self, name: str) -> tuple[tuple[str, str], ...] | None:
+        """Tool names and descriptions for one skill, or None when it is absent."""
+        skill = self._active.get(name) or self._catalog.get(name)
+        if skill is None:
+            return None
+        details = []
+        for tool in skill.tools:
+            function = tool.get("function") if isinstance(tool, dict) else None
+            if not isinstance(function, dict):
+                continue
+            tool_name = function.get("name")
+            if not isinstance(tool_name, str):
+                continue
+            description = function.get("description")
+            if not isinstance(description, str):
+                description = ""
+            details.append((tool_name, description))
+        return tuple(details)
+
+    def skill_description(self, name: str) -> str | None:
+        """The menu line for one skill, or None when it is absent."""
+        skill = self._active.get(name) or self._catalog.get(name)
+        if skill is None:
+            return None
+        return skill.description
+
+    def attach(self, server: McpServer) -> str | None:
+        """Connect one server and add its skill. An error string means it was not added."""
+        if server.name in self._catalog or server.name in {
+            "load_skill",
+            "unload_skill",
+        }:
+            return f"mcp server '{server.name}' matches an existing skill"
+        if not server.enabled:
+            return f"{server.name} is disabled."
+        self.warnings = [item for item in self.warnings if item[0] != server.name]
+        skill = self._handshake(server)
+        if skill is None:
+            reason = next(
+                (item[1] for item in reversed(self.warnings) if item[0] == server.name),
+                "unavailable",
+            )
+            return reason
+        catalog = dict(self._catalog)
+        catalog[server.name] = skill
+        self._catalog = _ordered(catalog)
+        self._owners = _tool_owners(self._catalog)
+        _register_for_exit(self)
+        return None
+
+    def detach(self, name: str) -> None:
+        """Unload one MCP skill, close its client, and clear its warning."""
+        self._active.pop(name, None)
+        client = self._clients.pop(name, None)
+        if client is not None:
+            client.close()
+        if name in self._catalog:
+            catalog = dict(self._catalog)
+            catalog.pop(name, None)
+            self._catalog = _ordered(catalog)
+            self._owners = _tool_owners(self._catalog)
+        self.warnings = [item for item in self.warnings if item[0] != name]
 
     def close(self) -> None:
         _live_registries.discard(self)

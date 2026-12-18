@@ -530,6 +530,25 @@ def test_environment_overrides_scalars_and_keeps_mcp(tmp_path):
     assert servers[0].env["CAIDO_ACCESS_TOKEN"] == "sekret"
 
 
+def test_mcp_enabled_defaults_to_on_and_rejects_a_non_boolean():
+    path = Path("demo.yaml")
+    text = "mcp:\n  caido:\n    command: x\n    enabled: false\n"
+    _, servers, _providers = config.parse_config(text, path)
+    assert servers[0].enabled is False
+
+    omitted = "mcp:\n  caido:\n    command: x\n"
+    _, servers, _providers = config.parse_config(omitted, path)
+    assert servers[0].enabled is True
+
+    remote = "mcp:\n  sentry:\n    url: https://mcp.sentry.dev/mcp\n    enabled: true\n"
+    _, servers, _providers = config.parse_config(remote, path)
+    assert servers[0].enabled is True
+
+    bad = "mcp:\n  caido:\n    command: x\n    enabled: 1\n"
+    with pytest.raises(SystemExit, match=r"enabled must be a boolean"):
+        config.parse_config(bad, path)
+
+
 def test_mcp_server_block_names_the_file_and_key():
     path = Path("demo.yaml")
     text = "mcp:\n  caido:\n    args: [serve]\n"

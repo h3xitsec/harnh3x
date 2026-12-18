@@ -16,6 +16,7 @@ dependencies = [
     "anthropic>=1.13.0,<2.0.0",
     "pyyaml>=6.0,<7.0",
     "termaid>=0.14.1,<0.15",
+    "ruamel.yaml>=0.18,<0.19",
 ]
 
 [dependency-groups]
