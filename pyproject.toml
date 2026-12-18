@@ -1,6 +1,6 @@
 [project]
 name = "harnh3x"
-version = "0.12.1"
+version = "0.13.0"
 description = "Custom AI harness"
 authors = [
     { name = "h3xit", email = "connect@h3x.it" }

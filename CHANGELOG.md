@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.0](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.12.1...harnh3x-v0.13.0) (2026-12-18)
+
+
+### Features
+
+* connect to a hosted MCP server without mcp-remote ([ae03b0a](https://github.com/h3xitsec/harnh3x/commit/ae03b0a5b76b5f9dd28b6444a527542abfb076dc))
+* list and manage MCP servers from the session ([ae03b0a](https://github.com/h3xitsec/harnh3x/commit/ae03b0a5b76b5f9dd28b6444a527542abfb076dc))
+
 ## [0.12.1](https://github.com/h3xitsec/harnh3x/compare/harnh3x-v0.12.0...harnh3x-v0.12.1) (2026-11-29)
 
 
